@@ -1,0 +1,169 @@
+kernel:
+  name: hotspot3d
+  category: rodinia
+  description: >
+    Rodinia hotspot3D thermal simulation stencil. Single OpenMP parallel
+    region over the z-dimension using schedule(runtime). Parameters are
+    OpenMP environment variables and compiler flags — no pragma injection
+    is needed because the pragmas are already in the source.
+
+  tuning:
+    type: openmp
+    backend: cpu
+    language: c
+
+  hardware:
+    target: cpu
+    physical_cores: 64
+
+  source:
+    file: benchmarks/rodinia/rodinia_3.1/openmp/hotspot3D/3D.c
+    include_dirs: []
+    # Base flags shared by every build; OPT_LEVEL and LTO are tuning
+    # parameters that extend/override these per configuration.
+    compile_flags:
+      - -g
+      - -fopenmp
+    binary_name: 3D_bin
+
+  execution:
+    # Skip pragma injection — parameters become env vars + compiler flags.
+    parameter_passing: env_vars
+
+    # hotspot3D prints "Time: X.XXX (s)" to stdout.
+    timing_method: stdout
+    timing_pattern: 'Time:\s*([\d.]+)\s*\(s\)'
+
+    # Positional arguments passed to every run of the binary.
+    run_args:
+      - "512"                                                                    # grid x
+      - "8"                                                                      # grid z (layers)
+      - "500"                                                                    # time steps
+      - "benchmarks/rodinia/rodinia_3.1/data/hotspot3D/power_512x8"
+      - "benchmarks/rodinia/rodinia_3.1/data/hotspot3D/temp_512x8"
+      - "output.out"
+
+    # Which parameters are set as environment variables before each run.
+    env_var_parameters:
+      - OMP_NUM_THREADS
+      - OMP_SCHEDULE
+      - OMP_PROC_BIND
+      - OMP_PLACES
+      - OMP_WAIT_POLICY
+
+    # Which parameters change the compile command (trigger a new binary build).
+    compiler_flag_parameters:
+      - OPT_LEVEL
+      - LTO
+
+    # Maps each compiler-flag parameter value to the actual compiler flag.
+    # Empty string means "do not add this flag".
+    compiler_flag_map:
+      OPT_LEVEL:
+        O3: "-O3"
+        O2: "-O2"
+        O1: "-O1"
+        O0: "-O0"
+      LTO:
+        "on":  "-flto"
+        "off": ""
+
+    # Fixed env vars applied to every run (not tunable).
+    fixed_env:
+      OMP_DYNAMIC: "false"
+
+    # Clear all inherited OMP_* vars before applying fixed_env and per-run
+    # overrides so stale settings from the shell never contaminate results.
+    clear_env_prefix: "OMP_"
+
+    # Baseline: compile with -O3 (common reference), run single-threaded.
+    baseline_compile_flags:
+      - -g
+      - -fopenmp
+      - -O3
+    baseline_env:
+      OMP_NUM_THREADS: "1"
+      OMP_DYNAMIC: "false"
+
+    baseline_runs: 5
+    warmup_runs: 1
+    timed_runs: 3
+    timeout_seconds: 120
+
+  loop_info:
+    total_loops: 3
+    nesting_depth: 3
+    bounds:
+      z: 8
+      y: 512
+      x: 512
+    parallel_candidates: ["z"]
+    tile_candidates: []
+
+  tuning_parameters:
+
+    OMP_NUM_THREADS:
+      type: discrete
+      subtype: discrete_set
+      range: [2, 256]
+      step: 2
+      values: [2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,
+               46,48,50,52,54,56,58,60,62,64,66,68,70,72,74,76,78,80,82,84,86,
+               88,90,92,94,96,98,100,102,104,106,108,110,112,114,116,118,120,
+               122,124,126,128,130,132,134,136,138,140,142,144,146,148,150,152,
+               154,156,158,160,162,164,166,168,170,172,174,176,178,180,182,184,
+               186,188,190,192,194,196,198,200,202,204,206,208,210,212,214,216,
+               218,220,222,224,226,228,230,232,234,236,238,240,242,244,246,248,
+               250,252,254,256]
+      hardware_max: false
+      description: "Team size for the parallel z-loop region."
+
+    OMP_SCHEDULE:
+      type: discrete
+      subtype: discrete_set
+      values: ["", "static", "static,1", "static,8", "static,32",
+               "dynamic", "dynamic,1", "dynamic,8",
+               "guided", "guided,8", "auto"]
+      description: >
+        Sets OMP_SCHEDULE for schedule(runtime) loops. Empty string means
+        do not export the variable (use the runtime's default).
+
+    OMP_PROC_BIND:
+      type: discrete
+      subtype: discrete_set
+      values: ["false", "true", "spread", "close", "master"]
+      description: "Thread affinity binding policy."
+
+    OMP_PLACES:
+      type: discrete
+      subtype: discrete_set
+      values: ["", "cores", "threads", "sockets"]
+      description: >
+        Processor places for thread binding. Empty string means do not
+        export the variable.
+
+    OMP_WAIT_POLICY:
+      type: discrete
+      subtype: categorical
+      values: ["ACTIVE", "PASSIVE"]
+      description: "Waiting thread policy: busy-spin vs yield."
+
+    OPT_LEVEL:
+      type: discrete
+      subtype: categorical
+      values: ["O3", "O2", "O1", "O0"]
+      description: "Compiler optimisation level (stored without leading dash)."
+
+    LTO:
+      type: discrete
+      subtype: categorical
+      values: ["off", "on"]   # quoted so YAML doesn't parse as booleans
+      description: "Link-time optimisation (-flto)."
+
+  # No pragma injection for this kernel; field kept for schema compatibility.
+  pragma_template:
+    parallel_loop: ""
+    tile_loops: []
+    collapse_candidate: false
+
+  user_hard_constraints: []
