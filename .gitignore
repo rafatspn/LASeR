@@ -1,3 +1,5 @@
 tuner_env
 benchmarks
 *.pyc
+*.log
+logs/
