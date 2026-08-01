@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import yaml
 
 def read_yaml_file(config_file_path):
@@ -18,6 +20,6 @@ def read_source_codes(source_code_paths):
     source_codes = {}
     for path in source_code_paths:
         with open(path, "r", encoding="utf-8") as source_file:
-            source_codes[path] = source_file.read()
+            source_codes[Path(path).name] = source_file.read()
 
     return source_codes
