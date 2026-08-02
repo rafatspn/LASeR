@@ -8,7 +8,12 @@ from typing import Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from logging_utils import LOGGER_NAME, configure_logger
-from initialize import read_yaml_file, read_source_codes
+from initialize import (
+    get_hardware_details,
+    get_search_space_size,
+    read_source_codes,
+    read_yaml_file,
+)
 
 
 logger = logging.getLogger(LOGGER_NAME)
@@ -22,6 +27,7 @@ class GraphState(TypedDict):
     metadata: dict[str, Any]
     tuning_parameters: list[str]
     search_space: dict[str, Any]
+    search_space_size: int
     compiler_report: dict[str, Any]
 
 
@@ -37,9 +43,15 @@ def initialization_node(state: GraphState) -> GraphState:
         app_config = read_yaml_file(args.app_config)
         kernel_config = app_config["kernel"]
         source_code = ''# read_source_codes(kernel_config["source"]["file"])
-        hardware = kernel_config["hardware"]
+        if args.tuning_type == "online":
+            hardware = get_hardware_details()
+            hardware_source = "detected"
+        else:
+            hardware = kernel_config["hardware"]
+            hardware_source = "app_config"
         metadata = kernel_config["tuning"]
         search_space = kernel_config["tuning_parameters"]
+        search_space_size = get_search_space_size(search_space)
         tuning_parameters = list(search_space.keys())
 
         logger.info("event=configuration_loaded path=%s", args.app_config)
@@ -48,14 +60,16 @@ def initialization_node(state: GraphState) -> GraphState:
             sorted(source_code),
         )
         logger.info(
-            "event=hardware_loaded hardware_keys=%s",
+            "event=hardware_loaded source=%s hardware_keys=%s",
+            hardware_source,
             sorted(hardware.keys()),
         )
         logger.info(
             "event=tuning_configuration_loaded metadata_keys=%s "
-            "tuning_parameters=%s",
+            "tuning_parameters=%s search_space_size=%d",
             sorted(metadata.keys()),
             tuning_parameters,
+            search_space_size,
         )
         return {
             "message": "Initialization completed",
@@ -65,6 +79,7 @@ def initialization_node(state: GraphState) -> GraphState:
             "metadata": metadata,
             "tuning_parameters": tuning_parameters,
             "search_space": search_space,
+            "search_space_size": search_space_size,
         }
     finally:
         elapsed_seconds = perf_counter() - start_time
@@ -166,11 +181,25 @@ def main():
             "(default: logs/laser.log)"
         ),
     )
+    parser.add_argument(
+        "--tuning_type",
+        choices=("offline", "online"),
+        default="offline",
+        help=(
+            "Use live hardware detection for online tuning or kernel.hardware "
+            "from the application configuration for offline tuning "
+            "(default: offline)"
+        ),
+    )
     global args
     args = parser.parse_args()
     configure_logger(args.log_file)
 
-    logger.info("event=framework_started app_config=%s", args.app_config)
+    logger.info(
+        "event=framework_started app_config=%s tuning_type=%s",
+        args.app_config,
+        args.tuning_type,
+    )
     graph = build_graph()
     try:
         graph.invoke({"message": ""})
