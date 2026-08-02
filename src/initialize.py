@@ -2,10 +2,27 @@ import os
 import platform
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+
+_LASER_ROOT = Path(__file__).resolve().parent.parent
+_COMPILER_REPORT_LIMIT = 4000
+_COMPILER_REPORT_NOISE = re.compile(
+    r"polybench_timer|polybench_alloc_data|print_array|__builtin_f"
+    r"|fprintf|fputc|fwrite|free/\d"
+    r"|function body not available"
+    r"|will not early inline"
+    r"|Considering inline candidate"
+    r"|statement clobbers memory"
+    r"|Unit growth for small function"
+    r"|Inlined \d+ calls"
+    r"|consider run-time aliasing"
+    r"|\*\*\*\*\*"
+)
 
 
 def read_yaml_file(config_file_path):
@@ -30,6 +47,7 @@ def read_source_codes(source_code_paths):
             source_codes[Path(path).name] = source_file.read()
 
     return source_codes
+
 
 def get_search_space_size(search_space: dict[str, dict[str, Any]]) -> int:
     """Return the search-space size using SAGA's domain product calculation."""
@@ -77,6 +95,66 @@ def get_hardware_details() -> dict[str, Any]:
         "os": platform.system(),
         "kernel_version": platform.release(),
     }
+
+
+def generate_compiler_details(
+    source_file: str,
+    compile_flags: list[str],
+    include_dirs: list[str],
+) -> str:
+    """Collect and clean a GCC optimization report as done by SAGA."""
+    source_path = Path(source_file)
+    if not source_path.is_absolute():
+        source_path = _LASER_ROOT / source_path
+
+    resolved_include_dirs = [
+        path if Path(path).is_absolute() else str(_LASER_ROOT / path)
+        for path in include_dirs
+    ]
+
+    try:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output_file = Path(temporary_directory) / "opt_report.o"
+            report_file = Path(temporary_directory) / "opt_report.txt"
+
+            flags = [flag for flag in compile_flags if "-fopt-info" not in flag]
+            flags.extend(["-c", f"-fopt-info-all={report_file}"])
+
+            command = ["gcc", *flags, str(source_path), "-o", str(output_file)]
+            for include_directory in resolved_include_dirs:
+                command.extend(["-I", include_directory])
+
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+
+            if report_file.exists():
+                raw_report = report_file.read_text(encoding="utf-8")
+                return _clean_compiler_report(raw_report, str(source_path))
+
+            if result.stderr:
+                return result.stderr[:_COMPILER_REPORT_LIMIT]
+
+            return ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _clean_compiler_report(raw_report: str, source_file: str) -> str:
+    filename = Path(source_file).name
+    path_prefix = re.compile(r"^[^\s:]+/" + re.escape(filename) + r":")
+    cleaned_lines = []
+
+    for line in raw_report.splitlines():
+        if _COMPILER_REPORT_NOISE.search(line):
+            continue
+        cleaned_lines.append(path_prefix.sub(f"{filename}:", line))
+
+    return "\n".join(cleaned_lines)[:_COMPILER_REPORT_LIMIT]
 
 
 def _get_cpu_model() -> str:

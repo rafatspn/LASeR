@@ -9,6 +9,7 @@ from langgraph.graph import END, START, StateGraph
 
 from logging_utils import LOGGER_NAME, configure_logger
 from initialize import (
+    generate_compiler_details,
     get_hardware_details,
     get_search_space_size,
     read_source_codes,
@@ -28,7 +29,7 @@ class GraphState(TypedDict):
     tuning_parameters: list[str]
     search_space: dict[str, Any]
     search_space_size: int
-    compiler_report: dict[str, Any]
+    compiler_report: str
 
 
 def start_node(state: GraphState) -> GraphState:
@@ -42,7 +43,17 @@ def initialization_node(state: GraphState) -> GraphState:
     try:
         app_config = read_yaml_file(args.app_config)
         kernel_config = app_config["kernel"]
+        source_config = kernel_config["source"]
         source_code = ''# read_source_codes(kernel_config["source"]["file"])
+        compiler_flags = kernel_config.get("execution", {}).get(
+            "baseline_compile_flags",
+            source_config.get("compile_flags", []),
+        )
+        compiler_report = generate_compiler_details(
+            source_file=source_config["file"],
+            compile_flags=compiler_flags,
+            include_dirs=source_config.get("include_dirs", []),
+        )
         if args.tuning_type == "online":
             hardware = get_hardware_details()
             hardware_source = "detected"
@@ -58,6 +69,10 @@ def initialization_node(state: GraphState) -> GraphState:
         logger.info(
             "event=source_code_loaded source_code_keys=%s",
             sorted(source_code),
+        )
+        logger.info(
+            "event=compiler_report_generated character_count=%d",
+            len(compiler_report),
         )
         logger.info(
             "event=hardware_loaded source=%s hardware_keys=%s",
@@ -80,6 +95,7 @@ def initialization_node(state: GraphState) -> GraphState:
             "tuning_parameters": tuning_parameters,
             "search_space": search_space,
             "search_space_size": search_space_size,
+            "compiler_report": compiler_report,
         }
     finally:
         elapsed_seconds = perf_counter() - start_time
