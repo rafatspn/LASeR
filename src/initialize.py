@@ -4,6 +4,7 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import yaml
@@ -11,6 +12,13 @@ import yaml
 
 _LASER_ROOT = Path(__file__).resolve().parent.parent
 _COMPILER_REPORT_LIMIT = 4000
+_PERF_STAT_LIMIT = 4000
+_PERF_EVENTS = (
+    "cache-misses,cache-references,"
+    "L1-dcache-load-misses,L1-dcache-loads,"
+    "LLC-load-misses,LLC-loads,"
+    "instructions,cycles"
+)
 _COMPILER_REPORT_NOISE = re.compile(
     r"polybench_timer|polybench_alloc_data|print_array|__builtin_f"
     r"|fprintf|fputc|fwrite|free/\d"
@@ -101,8 +109,12 @@ def generate_compiler_details(
     source_file: str,
     compile_flags: list[str],
     include_dirs: list[str],
+    compiler: str = "gcc",
 ) -> str:
-    """Collect and clean a GCC optimization report as done by SAGA."""
+    """Collect and clean a compiler optimization report as done by SAGA.
+
+    The `compiler` argument selects the compiler executable (e.g. 'gcc' or 'clang').
+    """
     source_path = Path(source_file)
     if not source_path.is_absolute():
         source_path = _LASER_ROOT / source_path
@@ -120,7 +132,7 @@ def generate_compiler_details(
             flags = [flag for flag in compile_flags if "-fopt-info" not in flag]
             flags.extend(["-c", f"-fopt-info-all={report_file}"])
 
-            command = ["gcc", *flags, str(source_path), "-o", str(output_file)]
+            command = [compiler, *flags, str(source_path), "-o", str(output_file)]
             for include_directory in resolved_include_dirs:
                 command.extend(["-I", include_directory])
 
@@ -142,6 +154,225 @@ def generate_compiler_details(
             return ""
     except (OSError, subprocess.SubprocessError):
         return ""
+
+
+def collect_baseline_measurements(
+    source_file: str,
+    compile_flags: list[str],
+    include_dirs: list[str],
+    run_args: list[str] | None = None,
+    environment: dict[str, Any] | None = None,
+    compiler: str = "gcc",
+    baseline_runs: int = 1,
+    warmup_runs: int = 0,
+    timeout_seconds: float = 120,
+    timing_method: str = "internal",
+    timing_pattern: str | None = None,
+    timing_unit: str = "seconds",
+    fixed_environment: dict[str, Any] | None = None,
+    clear_environment_prefix: str | None = None,
+) -> tuple[float | None, str]:
+    """Compile once, then measure the baseline runtime and perf counters.
+
+    Warmups are discarded and the arithmetic mean of the successful measured
+    runs is the baseline. The temporary executable is reused for ``perf stat``.
+    """
+    source_path = Path(source_file)
+    if not source_path.is_absolute():
+        source_path = _LASER_ROOT / source_path
+
+    resolved_include_dirs = [
+        path if Path(path).is_absolute() else str(_LASER_ROOT / path)
+        for path in include_dirs
+    ]
+
+    try:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            baseline_binary = Path(temporary_directory) / "baseline_bin"
+            flags = [
+                flag
+                for flag in compile_flags
+                if flag != "-c" and not flag.startswith("-fopt-info")
+            ]
+            command = [
+                compiler,
+                *flags,
+                str(source_path),
+                "-o",
+                str(baseline_binary),
+                "-lm",
+            ]
+            for include_directory in resolved_include_dirs:
+                command.extend(["-I", include_directory])
+
+            compilation = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if compilation.returncode != 0:
+                return None, ""
+
+            process_environment = _build_process_environment(
+                environment=environment,
+                fixed_environment=fixed_environment,
+                clear_environment_prefix=clear_environment_prefix,
+            )
+            baseline_runtime = measure_baseline_runtime(
+                str(baseline_binary),
+                run_args=run_args,
+                environment=process_environment,
+                baseline_runs=baseline_runs,
+                warmup_runs=warmup_runs,
+                timeout_seconds=timeout_seconds,
+                timing_method=timing_method,
+                timing_pattern=timing_pattern,
+                timing_unit=timing_unit,
+            )
+            perf_stat = collect_perf_stat(
+                str(baseline_binary),
+                run_args=run_args,
+                environment=process_environment,
+            )
+            return baseline_runtime, perf_stat
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+
+
+def measure_baseline_runtime(
+    baseline_binary_path: str,
+    run_args: list[str] | None = None,
+    environment: dict[str, str] | None = None,
+    baseline_runs: int = 1,
+    warmup_runs: int = 0,
+    timeout_seconds: float = 120,
+    timing_method: str = "internal",
+    timing_pattern: str | None = None,
+    timing_unit: str = "seconds",
+) -> float | None:
+    """Return the average runtime after warmup and timed runs."""
+    if not Path(baseline_binary_path).exists() or baseline_runs < 1:
+        return None
+
+    runtimes: list[float] = []
+    total_runs = warmup_runs + baseline_runs
+
+    for run_index in range(total_runs):
+        try:
+            started = perf_counter()
+            result = subprocess.run(
+                [
+                    baseline_binary_path,
+                    *(str(argument) for argument in (run_args or [])),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+                cwd=_LASER_ROOT,
+                env=environment,
+            )
+            wall_time = perf_counter() - started
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+        if result.returncode != 0:
+            return None
+        if run_index < warmup_runs:
+            continue
+
+        runtime = _extract_runtime(
+            result.stdout,
+            result.stderr,
+            wall_time,
+            timing_method,
+            timing_pattern,
+            timing_unit,
+        )
+        runtimes.append(runtime)
+
+    return sum(runtimes) / len(runtimes) if runtimes else None
+
+
+def collect_perf_stat(
+    baseline_binary_path: str,
+    run_args: list[str] | None = None,
+    environment: dict[str, Any] | None = None,
+) -> str:
+    """Run perf stat on a baseline binary and return its raw stderr output."""
+    if not Path(baseline_binary_path).exists():
+        return ""
+
+    process_environment = environment or os.environ.copy()
+
+    try:
+        result = subprocess.run(
+            [
+                "perf",
+                "stat",
+                "-e",
+                _PERF_EVENTS,
+                baseline_binary_path,
+                *(str(argument) for argument in (run_args or [])),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            cwd=_LASER_ROOT,
+            env=process_environment,
+        )
+        return result.stderr[:_PERF_STAT_LIMIT]
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _build_process_environment(
+    environment: dict[str, Any] | None,
+    fixed_environment: dict[str, Any] | None,
+    clear_environment_prefix: str | None,
+) -> dict[str, str]:
+    process_environment = os.environ.copy()
+    if clear_environment_prefix:
+        process_environment = {
+            key: value
+            for key, value in process_environment.items()
+            if not key.startswith(clear_environment_prefix)
+        }
+
+    for overrides in (fixed_environment or {}, environment or {}):
+        for key, value in overrides.items():
+            if value == "":
+                process_environment.pop(key, None)
+            else:
+                process_environment[key] = str(value)
+    return process_environment
+
+
+def _extract_runtime(
+    stdout: str,
+    stderr: str,
+    wall_time: float,
+    timing_method: str,
+    timing_pattern: str | None,
+    timing_unit: str,
+) -> float:
+    if timing_method == "stdout" and timing_pattern:
+        match = re.search(timing_pattern, stdout) or re.search(timing_pattern, stderr)
+        if match is not None:
+            try:
+                runtime = float(match.group(1))
+                return runtime / 1000.0 if timing_unit == "ms" else runtime
+            except (IndexError, ValueError):
+                pass
+    elif timing_method == "polybench":
+        for line in reversed(stderr.strip().splitlines()):
+            if re.fullmatch(r"\d+\.?\d*", line.strip()):
+                return float(line.strip())
+
+    return wall_time
 
 
 def _clean_compiler_report(raw_report: str, source_file: str) -> str:

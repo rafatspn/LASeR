@@ -3,3 +3,4 @@ benchmarks
 *.pyc
 *.log
 logs/
+.claude/

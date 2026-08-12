@@ -1,5 +1,6 @@
 import argparse
 import logging
+import shutil
 from collections.abc import Callable
 from functools import wraps
 from time import perf_counter
@@ -9,6 +10,7 @@ from langgraph.graph import END, START, StateGraph
 
 from logging_utils import LOGGER_NAME, configure_logger
 from initialize import (
+    collect_baseline_measurements,
     generate_compiler_details,
     get_hardware_details,
     get_search_space_size,
@@ -30,6 +32,8 @@ class GraphState(TypedDict):
     search_space: dict[str, Any]
     search_space_size: int
     compiler_report: str
+    perf_stat: str
+    baseline_runtime: float | None
 
 
 def start_node(state: GraphState) -> GraphState:
@@ -44,20 +48,45 @@ def initialization_node(state: GraphState) -> GraphState:
         app_config = read_yaml_file(args.app_config)
         kernel_config = app_config["kernel"]
         source_config = kernel_config["source"]
-        source_code = ''# read_source_codes(kernel_config["source"]["file"])
-        compiler_flags = kernel_config.get("execution", {}).get(
+        source_code = read_source_codes(source_config["file"])
+        execution_cfg = kernel_config.get("execution", {})
+        compiler_flags = execution_cfg.get(
             "baseline_compile_flags",
             source_config.get("compile_flags", []),
         )
+        # Prefer CLI `--compiler` if provided, otherwise app config, default to 'gcc'
+        compiler_bin = args.__dict__.get("compiler") or execution_cfg.get("compiler", "gcc")
+        # Resolve to absolute path when possible
+        compiler_bin = shutil.which(compiler_bin) or compiler_bin
+        logger.info("event=compiler_selected compiler=%s", compiler_bin)
         compiler_report = generate_compiler_details(
             source_file=source_config["file"],
             compile_flags=compiler_flags,
             include_dirs=source_config.get("include_dirs", []),
+            compiler=compiler_bin,
         )
         if args.tuning_type == "online":
+            baseline_runtime, perf_stat = collect_baseline_measurements(
+                source_file=source_config["file"],
+                compile_flags=compiler_flags,
+                include_dirs=source_config.get("include_dirs", []),
+                run_args=execution_cfg.get("run_args", []),
+                environment=execution_cfg.get("baseline_env", {}),
+                compiler=compiler_bin,
+                baseline_runs=execution_cfg.get("baseline_runs", 1),
+                warmup_runs=execution_cfg.get("warmup_runs", 0),
+                timeout_seconds=execution_cfg.get("timeout_seconds", 120),
+                timing_method=execution_cfg.get("timing_method", "internal"),
+                timing_pattern=execution_cfg.get("timing_pattern"),
+                timing_unit=execution_cfg.get("timing_unit", "seconds"),
+                fixed_environment=execution_cfg.get("fixed_env", {}),
+                clear_environment_prefix=execution_cfg.get("clear_env_prefix"),
+            )
             hardware = get_hardware_details()
             hardware_source = "detected"
         else:
+            baseline_runtime = None
+            perf_stat = ""
             hardware = kernel_config["hardware"]
             hardware_source = "app_config"
         metadata = kernel_config["tuning"]
@@ -74,6 +103,17 @@ def initialization_node(state: GraphState) -> GraphState:
             "event=compiler_report_generated character_count=%d",
             len(compiler_report),
         )
+        logger.info(
+            "event=perf_stat_collected character_count=%d",
+            len(perf_stat),
+        )
+        if baseline_runtime is None:
+            logger.info("event=baseline_runtime_unavailable")
+        else:
+            logger.info(
+                "event=baseline_runtime_measured elapsed_seconds=%.6f",
+                baseline_runtime,
+            )
         logger.info(
             "event=hardware_loaded source=%s hardware_keys=%s",
             hardware_source,
@@ -96,6 +136,8 @@ def initialization_node(state: GraphState) -> GraphState:
             "search_space": search_space,
             "search_space_size": search_space_size,
             "compiler_report": compiler_report,
+            "perf_stat": perf_stat,
+            "baseline_runtime": baseline_runtime,
         }
     finally:
         elapsed_seconds = perf_counter() - start_time
@@ -128,7 +170,7 @@ def end_node(state: GraphState) -> GraphState:
         state,
     )
     print("Tuning completed. Final state:")
-    print(state)
+    print(state["baseline_runtime"])
     return state
 
 
@@ -206,6 +248,12 @@ def main():
             "from the application configuration for offline tuning "
             "(default: offline)"
         ),
+    )
+    parser.add_argument(
+        "--compiler",
+        type=str,
+        default=None,
+        help=("Path or name of the compiler executable to use (overrides app_config)"),
     )
     global args
     args = parser.parse_args()
