@@ -1,0 +1,7 @@
+langgraph==1.2.10
+PyYAML==6.0.3
+
+# These versions share the tree-sitter ABI expected by the local parser.
+tree-sitter==0.23.2
+tree-sitter-c==0.21.3
+tree-sitter-cpp==0.22.3

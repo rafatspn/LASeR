@@ -8,6 +8,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from code_site_extraction import extract_code_sites
 from logging_utils import LOGGER_NAME, configure_logger
 from initialize import (
     collect_baseline_measurements,
@@ -34,6 +35,7 @@ class GraphState(TypedDict):
     compiler_report: str
     perf_stat: str
     baseline_runtime: float | None
+    code_sites: dict[str, Any]
 
 
 def start_node(state: GraphState) -> GraphState:
@@ -147,6 +149,35 @@ def initialization_node(state: GraphState) -> GraphState:
         )
 
 
+def code_site_extraction_node(state: GraphState) -> GraphState:
+    """Extract code regions affected by each configured tuning parameter."""
+    start_time = perf_counter()
+    try:
+        code_sites = extract_code_sites(state["app_config"])
+        parameter_summary = {
+            parameter_name: {
+                "method": parameter_data["extraction_method"],
+                "site_count": len(parameter_data["sites"]),
+                "total_lines": parameter_data["total_lines"],
+            }
+            for parameter_name, parameter_data in code_sites.items()
+            if not parameter_name.startswith("_")
+        }
+        logger.info(
+            "event=code_sites_extracted parameters=%s",
+            parameter_summary,
+        )
+        return {
+            "message": "Code-site extraction completed",
+            "code_sites": code_sites,
+        }
+    finally:
+        logger.info(
+            "event=code_site_extraction_timer elapsed_seconds=%.6f",
+            perf_counter() - start_time,
+        )
+
+
 def orchestrator(state: GraphState) -> GraphState:
     start_time = perf_counter()
     try:
@@ -208,6 +239,10 @@ def build_graph():
         logged_node("initialization", initialization_node),
     )
     builder.add_node(
+        "code_site_extraction",
+        logged_node("code_site_extraction", code_site_extraction_node),
+    )
+    builder.add_node(
         "orchestrator",
         logged_node("orchestrator", orchestrator),
     )
@@ -215,7 +250,8 @@ def build_graph():
 
     builder.add_edge(START, "start")
     builder.add_edge("start", "initialization")
-    builder.add_edge("initialization", "orchestrator")
+    builder.add_edge("initialization", "code_site_extraction")
+    builder.add_edge("code_site_extraction", "orchestrator")
     builder.add_edge("orchestrator", "end")
     builder.add_edge("end", END)
 

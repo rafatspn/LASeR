@@ -4,3 +4,4 @@ benchmarks
 *.log
 logs/
 .claude/
+tests/
