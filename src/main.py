@@ -8,6 +8,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from analysis import analyze_parameters
 from code_site_extraction import extract_code_sites
 from logging_utils import LOGGER_NAME, configure_logger
 from initialize import (
@@ -36,6 +37,7 @@ class GraphState(TypedDict):
     perf_stat: str
     baseline_runtime: float | None
     code_sites: dict[str, Any]
+    analysis: dict[str, Any]
 
 
 def start_node(state: GraphState) -> GraphState:
@@ -178,6 +180,36 @@ def code_site_extraction_node(state: GraphState) -> GraphState:
         )
 
 
+def analysis_node(state: GraphState) -> GraphState:
+    """Run standalone LLM analysis for every tuning parameter."""
+    start_time = perf_counter()
+    try:
+        analysis = analyze_parameters(
+            code_sites=state["code_sites"],
+            app_config=state["app_config"],
+            hardware=state["hardware"],
+            compiler_report=state["compiler_report"],
+            perf_stat=state["perf_stat"],
+            model=getattr(args, "tuning_llm", None),
+            api_base=getattr(args, "analysis_api_base", None),
+            max_workers=getattr(args, "analysis_max_workers", None) or 8,
+        )
+        logger.info(
+            "event=analysis_generated parameters=%s failed_parameters=%s",
+            sorted(name for name in analysis if not name.startswith("_")),
+            analysis.get("_metadata", {}).get("failed_parameters", []),
+        )
+        return {
+            "message": "Analysis completed",
+            "analysis": analysis,
+        }
+    finally:
+        logger.info(
+            "event=analysis_timer elapsed_seconds=%.6f",
+            perf_counter() - start_time,
+        )
+
+
 def orchestrator(state: GraphState) -> GraphState:
     start_time = perf_counter()
     try:
@@ -196,12 +228,12 @@ def orchestrator(state: GraphState) -> GraphState:
 
 
 def end_node(state: GraphState) -> GraphState:
-    logger.info(
-        "event=tuning_completed configuration_keys=%s",
-        state,
-    )
+    # logger.info(
+    #     "event=tuning_completed configuration_keys=%s",
+    #     state,
+    # )
     print("Tuning completed. Final state:")
-    print(state["baseline_runtime"])
+    print(state["analysis"])
     return state
 
 
@@ -243,6 +275,10 @@ def build_graph():
         logged_node("code_site_extraction", code_site_extraction_node),
     )
     builder.add_node(
+        "analysis",
+        logged_node("analysis", analysis_node),
+    )
+    builder.add_node(
         "orchestrator",
         logged_node("orchestrator", orchestrator),
     )
@@ -251,7 +287,8 @@ def build_graph():
     builder.add_edge(START, "start")
     builder.add_edge("start", "initialization")
     builder.add_edge("initialization", "code_site_extraction")
-    builder.add_edge("code_site_extraction", "orchestrator")
+    builder.add_edge("code_site_extraction", "analysis")
+    builder.add_edge("analysis", "orchestrator")
     builder.add_edge("orchestrator", "end")
     builder.add_edge("end", END)
 
@@ -290,6 +327,31 @@ def main():
         type=str,
         default=None,
         help=("Path or name of the compiler executable to use (overrides app_config)"),
+    )
+    parser.add_argument(
+        "--tuning_llm",
+        dest="tuning_llm",
+        type=str,
+        default=None,
+        help=(
+            "LLM used for tuning-parameter analysis "
+            "(default: LASER_ANALYSIS_MODEL or "
+            "openrouter:openai/gpt-4o-mini)"
+        ),
+    )
+    parser.add_argument(
+        "--analysis-api-base",
+        dest="analysis_api_base",
+        type=str,
+        default=None,
+        help="Optional OpenRouter API base URL for analysis",
+    )
+    parser.add_argument(
+        "--analysis-max-workers",
+        dest="analysis_max_workers",
+        type=int,
+        default=None,
+        help="Maximum concurrent per-parameter LLM calls (default: 8)",
     )
     global args
     args = parser.parse_args()
