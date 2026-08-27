@@ -10,8 +10,10 @@ from langgraph.graph import END, START, StateGraph
 
 from analysis import analyze_parameters
 from code_site_extraction import extract_code_sites
+from guardrail_agent import generate_guardrails
 from logging_utils import LOGGER_NAME, configure_logger
 from synthesis import SynthesisError, placeholder_synthesis, synthesize_parameters
+from tuning_agent import TuningAgent
 from initialize import (
     collect_baseline_measurements,
     generate_compiler_details,
@@ -40,6 +42,8 @@ class GraphState(TypedDict):
     code_sites: dict[str, Any]
     analysis: dict[str, Any]
     synthesis: dict[str, Any]
+    guardrails: dict[str, Any]
+    tuning: dict[str, Any]
 
 
 def start_node(state: GraphState) -> GraphState:
@@ -256,6 +260,75 @@ def analysis_and_synthesis_node(state: GraphState) -> GraphState:
         )
 
 
+def guardrail(state: GraphState) -> GraphState:
+    """Classify constraints and create hard/soft guardrails through tools."""
+    start_time = perf_counter()
+    try:
+        guardrails = generate_guardrails(
+            app_config=state["app_config"],
+            hardware=state["hardware"],
+            analysis=state["analysis"],
+            synthesis=state["synthesis"],
+            compiler_report=state["compiler_report"],
+            perf_stat=state["perf_stat"],
+            model=getattr(args, "tuning_llm", None),
+            api_base=getattr(args, "analysis_api_base", None),
+        )
+        logger.info(
+            "event=guardrails_generated hard_count=%d soft_count=%d phase=%s",
+            len(guardrails["hard_guardrails"]),
+            len(guardrails["soft_guardrails"]),
+            guardrails["metadata"]["phase"],
+        )
+        return {
+            "message": "Guardrail generation completed",
+            "guardrails": guardrails,
+        }
+    finally:
+        logger.info(
+            "event=guardrail_timer elapsed_seconds=%.6f",
+            perf_counter() - start_time,
+        )
+
+
+def tuning(state: GraphState) -> GraphState:
+    """Generate the initial configuration batch with the tuning agent."""
+    start_time = perf_counter()
+    try:
+        agent = TuningAgent(
+            batch_size=getattr(args, "cold_start_batch_size", 10),
+            model=getattr(args, "tuning_llm", None),
+            api_base=getattr(args, "analysis_api_base", None),
+        )
+        tuning_result = agent.run(
+            app_config=state["app_config"],
+            hardware=state["hardware"],
+            analysis=state["analysis"],
+            synthesis=state["synthesis"],
+            guardrails=state["guardrails"],
+            compiler_report=state["compiler_report"],
+            perf_stat=state["perf_stat"],
+            baseline_runtime=state["baseline_runtime"],
+            code_sites=state["code_sites"],
+            source_code=state["source_code"],
+            search_space_size=state["search_space_size"],
+        )
+        logger.info(
+            "event=cold_start_configurations_generated count=%d status=%s",
+            len(tuning_result["configurations"]),
+            tuning_result["metadata"]["status"],
+        )
+        return {
+            "message": "Cold-start configuration generation completed",
+            "tuning": tuning_result,
+        }
+    finally:
+        logger.info(
+            "event=tuning_timer elapsed_seconds=%.6f",
+            perf_counter() - start_time,
+        )
+
+
 def orchestrator(state: GraphState) -> GraphState:
     start_time = perf_counter()
     try:
@@ -279,7 +352,7 @@ def end_node(state: GraphState) -> GraphState:
     #     state,
     # )
     print("Tuning completed. Final state:")
-    print({"analysis": state["analysis"], "synthesis": state["synthesis"]})
+    print(state)
     return state
 
 
@@ -325,6 +398,14 @@ def build_graph():
         logged_node("analysis_and_synthesis", analysis_and_synthesis_node),
     )
     builder.add_node(
+        "guardrail",
+        logged_node("guardrail", guardrail),
+    )
+    builder.add_node(
+        "tuning",
+        logged_node("tuning", tuning),
+    )
+    builder.add_node(
         "orchestrator",
         logged_node("orchestrator", orchestrator),
     )
@@ -334,7 +415,9 @@ def build_graph():
     builder.add_edge("start", "initialization")
     builder.add_edge("initialization", "code_site_extraction")
     builder.add_edge("code_site_extraction", "analysis_and_synthesis")
-    builder.add_edge("analysis_and_synthesis", "orchestrator")
+    builder.add_edge("analysis_and_synthesis", "guardrail")
+    builder.add_edge("guardrail", "tuning")
+    builder.add_edge("tuning", "orchestrator")
     builder.add_edge("orchestrator", "end")
     builder.add_edge("end", END)
 
@@ -380,8 +463,9 @@ def main():
         type=str,
         default=None,
         help=(
-            "LLM used for tuning-parameter analysis and cross-parameter synthesis "
-            "(default: LASER_ANALYSIS_MODEL or "
+            "LLM used for analysis, synthesis, guardrail decisions, and tuning "
+            "(tuning-agent fallback: LASER_TUNING_MODEL, then "
+            "LASER_ANALYSIS_MODEL; default: "
             "openrouter:openai/gpt-4o-mini)"
         ),
     )
@@ -390,7 +474,10 @@ def main():
         dest="analysis_api_base",
         type=str,
         default=None,
-        help="Optional OpenRouter API base URL for analysis",
+        help=(
+            "Optional OpenRouter API base URL for analysis, synthesis, "
+            "guardrails, and tuning"
+        ),
     )
     parser.add_argument(
         "--analysis-max-workers",
@@ -398,6 +485,16 @@ def main():
         type=int,
         default=None,
         help="Maximum concurrent per-parameter LLM calls (default: 8)",
+    )
+    parser.add_argument(
+        "--cold-start-batch-size",
+        dest="cold_start_batch_size",
+        type=int,
+        default=10,
+        help=(
+            "Number of initial configurations proposed by the tuning agent "
+            "(default: 10)"
+        ),
     )
     global args
     args = parser.parse_args()
