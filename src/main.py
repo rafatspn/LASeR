@@ -11,6 +11,7 @@ from langgraph.graph import END, START, StateGraph
 from analysis import analyze_parameters
 from code_site_extraction import extract_code_sites
 from logging_utils import LOGGER_NAME, configure_logger
+from synthesis import SynthesisError, placeholder_synthesis, synthesize_parameters
 from initialize import (
     collect_baseline_measurements,
     generate_compiler_details,
@@ -38,6 +39,7 @@ class GraphState(TypedDict):
     baseline_runtime: float | None
     code_sites: dict[str, Any]
     analysis: dict[str, Any]
+    synthesis: dict[str, Any]
 
 
 def start_node(state: GraphState) -> GraphState:
@@ -180,32 +182,76 @@ def code_site_extraction_node(state: GraphState) -> GraphState:
         )
 
 
-def analysis_node(state: GraphState) -> GraphState:
-    """Run standalone LLM analysis for every tuning parameter."""
-    start_time = perf_counter()
+def analysis(state: GraphState) -> GraphState:
+    """Run per-parameter analysis and return its state update."""
+    result = analyze_parameters(
+        code_sites=state["code_sites"],
+        app_config=state["app_config"],
+        hardware=state["hardware"],
+        compiler_report=state["compiler_report"],
+        perf_stat=state["perf_stat"],
+        model=getattr(args, "tuning_llm", None),
+        api_base=getattr(args, "analysis_api_base", None),
+        max_workers=getattr(args, "analysis_max_workers", None) or 8,
+    )
+    logger.info(
+        "event=analysis_generated parameters=%s failed_parameters=%s",
+        sorted(name for name in result if not name.startswith("_")),
+        result.get("_metadata", {}).get("failed_parameters", []),
+    )
+    return {"analysis": result}
+
+
+def synthesis(state: GraphState) -> GraphState:
+    """Synthesize cross-parameter results from ``state['analysis']``."""
+    analysis_result = state["analysis"]
+    parameter_names = [
+        name for name in analysis_result if not name.startswith("_")
+    ]
     try:
-        analysis = analyze_parameters(
-            code_sites=state["code_sites"],
+        result = synthesize_parameters(
+            per_parameter_analysis=analysis_result,
             app_config=state["app_config"],
             hardware=state["hardware"],
             compiler_report=state["compiler_report"],
             perf_stat=state["perf_stat"],
             model=getattr(args, "tuning_llm", None),
             api_base=getattr(args, "analysis_api_base", None),
-            max_workers=getattr(args, "analysis_max_workers", None) or 8,
         )
-        logger.info(
-            "event=analysis_generated parameters=%s failed_parameters=%s",
-            sorted(name for name in analysis if not name.startswith("_")),
-            analysis.get("_metadata", {}).get("failed_parameters", []),
+    except SynthesisError as error:
+        logger.error("event=synthesis_failed error=%s", error)
+        result = placeholder_synthesis(
+            parameter_names,
+            error=str(error),
+            model=getattr(args, "tuning_llm", None),
+            total_tokens=error.total_tokens,
+            attempts=error.attempts,
         )
+    logger.info(
+        "event=synthesis_generated status=%s interactions=%d "
+        "missing_constraints=%d",
+        result.get("_metadata", {}).get("status", "unknown"),
+        len(result.get("parameter_interactions", {}).get("pairs", [])),
+        len(result.get("missing_constraints", [])),
+    )
+    return {"synthesis": result}
+
+
+def analysis_and_synthesis_node(state: GraphState) -> GraphState:
+    """Run separate analysis and synthesis functions in one graph node."""
+    start_time = perf_counter()
+    try:
+        analysis_update = analysis(state)
+        state_after_analysis = {**state, **analysis_update}
+        synthesis_update = synthesis(state_after_analysis)
         return {
-            "message": "Analysis completed",
-            "analysis": analysis,
+            "message": "Analysis and synthesis completed",
+            **analysis_update,
+            **synthesis_update,
         }
     finally:
         logger.info(
-            "event=analysis_timer elapsed_seconds=%.6f",
+            "event=analysis_and_synthesis_timer elapsed_seconds=%.6f",
             perf_counter() - start_time,
         )
 
@@ -233,7 +279,7 @@ def end_node(state: GraphState) -> GraphState:
     #     state,
     # )
     print("Tuning completed. Final state:")
-    print(state["analysis"])
+    print({"analysis": state["analysis"], "synthesis": state["synthesis"]})
     return state
 
 
@@ -275,8 +321,8 @@ def build_graph():
         logged_node("code_site_extraction", code_site_extraction_node),
     )
     builder.add_node(
-        "analysis",
-        logged_node("analysis", analysis_node),
+        "analysis_and_synthesis",
+        logged_node("analysis_and_synthesis", analysis_and_synthesis_node),
     )
     builder.add_node(
         "orchestrator",
@@ -287,8 +333,8 @@ def build_graph():
     builder.add_edge(START, "start")
     builder.add_edge("start", "initialization")
     builder.add_edge("initialization", "code_site_extraction")
-    builder.add_edge("code_site_extraction", "analysis")
-    builder.add_edge("analysis", "orchestrator")
+    builder.add_edge("code_site_extraction", "analysis_and_synthesis")
+    builder.add_edge("analysis_and_synthesis", "orchestrator")
     builder.add_edge("orchestrator", "end")
     builder.add_edge("end", END)
 
@@ -334,7 +380,7 @@ def main():
         type=str,
         default=None,
         help=(
-            "LLM used for tuning-parameter analysis "
+            "LLM used for tuning-parameter analysis and cross-parameter synthesis "
             "(default: LASER_ANALYSIS_MODEL or "
             "openrouter:openai/gpt-4o-mini)"
         ),

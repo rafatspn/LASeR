@@ -2,8 +2,8 @@
 
 The paper and SAGA split pre-tuning reasoning into two stages: focused analysis
 of each tuning parameter followed by cross-parameter synthesis. This module
-implements only the first stage. It deliberately has no LangGraph dependency so
-it can be tested and reused independently of the graph.
+implements the first stage; :mod:`synthesis` implements the second. Both remain
+independent of LangGraph so they can be tested and reused outside the graph.
 """
 
 from __future__ import annotations
