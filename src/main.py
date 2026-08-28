@@ -1,8 +1,11 @@
 import argparse
+import csv
+import json
 import logging
 import shutil
 from collections.abc import Callable
 from functools import wraps
+from pathlib import Path
 from time import perf_counter
 from typing import Any, TypedDict
 
@@ -10,7 +13,11 @@ from langgraph.graph import END, START, StateGraph
 
 from analysis import analyze_parameters
 from code_site_extraction import extract_code_sites
-from guardrail_agent import generate_guardrails
+from guardrail_agent import (
+    generate_guardrails,
+    update_hard_guardrails_from_failures,
+    update_soft_guardrails_from_trends,
+)
 from logging_utils import LOGGER_NAME, configure_logger
 from synthesis import SynthesisError, placeholder_synthesis, synthesize_parameters
 from tuning_agent import TuningAgent
@@ -26,6 +33,104 @@ from initialize import (
 
 
 logger = logging.getLogger(LOGGER_NAME)
+
+
+def _serialize_csv_value(value: Any) -> Any:
+    """Return a stable CSV representation for scalar or structured values."""
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, sort_keys=True)
+    return value
+
+
+def save_tuning_configurations(
+    csv_path: str | Path,
+    configurations: list[dict[str, Any]],
+    parameter_names: list[str],
+    iteration: int,
+    phase: str,
+) -> None:
+    """Append a tuning batch and its measured results to a CSV file."""
+    if not configurations:
+        return
+
+    output_path = Path(csv_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "iteration",
+        "phase",
+        "config_id",
+        *parameter_names,
+        "runtime_seconds",
+        "speedup",
+        "status",
+        "error_message",
+    ]
+    file_has_content = output_path.exists() and output_path.stat().st_size > 0
+
+    if file_has_content:
+        with output_path.open(newline="", encoding="utf-8") as csv_file:
+            existing_header = next(csv.reader(csv_file), [])
+        if existing_header != fieldnames:
+            raise ValueError(
+                f"Evaluation CSV header does not match this search space: "
+                f"{output_path}"
+            )
+
+    with output_path.open("a", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        if not file_has_content:
+            writer.writeheader()
+        for configuration in configurations:
+            parameters = configuration.get("parameters", {})
+            writer.writerow(
+                {
+                    "iteration": iteration,
+                    "phase": phase,
+                    "config_id": configuration.get("config_id", ""),
+                    **{
+                        parameter_name: _serialize_csv_value(
+                            parameters.get(parameter_name)
+                        )
+                        for parameter_name in parameter_names
+                    },
+                    "runtime_seconds": _serialize_csv_value(
+                        configuration.get("runtime_seconds")
+                    ),
+                    "speedup": _serialize_csv_value(
+                        configuration.get("speedup")
+                    ),
+                    "status": configuration.get("status", ""),
+                    "error_message": configuration.get("error_message") or "",
+                }
+            )
+
+    logger.info(
+        "event=evaluations_saved csv_file=%s iteration=%d phase=%s count=%d",
+        output_path,
+        iteration,
+        phase,
+        len(configurations),
+    )
+
+
+def resolve_max_tuning_iterations(
+    kernel_config: dict[str, Any],
+    cli_value: int | None,
+) -> int:
+    """Resolve iteration count from CLI, then YAML, then the default of five."""
+    configured = kernel_config.get("tuning", {}).get("iterations", 5)
+    raw_value = cli_value if cli_value is not None else configured
+    try:
+        iterations = int(raw_value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            "tuning iteration count must be a positive integer"
+        ) from error
+    if iterations < 1:
+        raise ValueError("tuning iteration count must be at least 1")
+    return iterations
 
 
 class GraphState(TypedDict):
@@ -47,10 +152,13 @@ class GraphState(TypedDict):
     tuning: dict[str, Any]
     evaluation_history: list[dict[str, Any]]
     trend_analysis: dict[str, Any]
+    hard_guardrail_decision: dict[str, Any]
+    soft_guardrail_decision: dict[str, Any]
     iteration: int
     max_iterations: int
     evaluation_budget: int
     trend_window: int
+    evaluation_csv_path: str
 
 
 def start_node(state: GraphState) -> GraphState:
@@ -157,14 +265,18 @@ def initialization_node(state: GraphState) -> GraphState:
             "baseline_runtime": baseline_runtime,
             "evaluation_history": [],
             "trend_analysis": {},
+            "hard_guardrail_decision": {},
+            "soft_guardrail_decision": {},
             "iteration": 0,
-            "max_iterations": max(
-                int(getattr(args, "max_tuning_iterations", 5)), 1
+            "max_iterations": resolve_max_tuning_iterations(
+                kernel_config,
+                getattr(args, "max_tuning_iterations", None),
             ),
             "evaluation_budget": max(
                 int(getattr(args, "evaluation_budget", 50)), 1
             ),
             "trend_window": max(int(getattr(args, "trend_window", 10)), 3),
+            "evaluation_csv_path": getattr(args, "evaluation_csv", ""),
         }
     finally:
         elapsed_seconds = perf_counter() - start_time
@@ -429,6 +541,15 @@ def tuning(state: GraphState) -> GraphState:
                 else 0
             ),
         }
+        evaluation_csv_path = state.get("evaluation_csv_path", "")
+        if evaluation_csv_path:
+            save_tuning_configurations(
+                csv_path=evaluation_csv_path,
+                configurations=tuning_result["configurations"],
+                parameter_names=list(state["search_space"].keys()),
+                iteration=iteration,
+                phase=tuning_result["phase"],
+            )
         updated_history = [
             *evaluation_history,
             *(
@@ -454,8 +575,84 @@ def tuning(state: GraphState) -> GraphState:
         )
 
 
+def _latest_batch_execution_failures(
+    state: GraphState,
+) -> list[dict[str, Any]]:
+    """Return execution failures from the latest tuning-node output only."""
+    iteration = state["iteration"]
+    return [
+        {**configuration, "iteration": iteration}
+        for configuration in state.get("tuning", {}).get("configurations", [])
+        if configuration.get("status") == "execution_failed"
+    ]
+
+
+def route_after_tuning(state: GraphState) -> str:
+    """Route failed batches through hard guardrails before retrying tuning."""
+    return "execution_failure" if _latest_batch_execution_failures(state) else "evaluated"
+
+
+def hard_guardrail_update(state: GraphState) -> GraphState:
+    """Ask the guardrail agent about failures from the just-executed batch."""
+    start_time = perf_counter()
+    try:
+        iteration = state["iteration"]
+        failures = _latest_batch_execution_failures(state)
+        if not failures:
+            decision = {
+                "status": "no_failures",
+                "iteration": iteration,
+                "failed_evaluations": 0,
+                "added_guardrail_ids": [],
+            }
+            logger.info(
+                "event=hard_guardrail_failure_update_skipped iteration=%d "
+                "reason=no_failures",
+                iteration,
+            )
+            return {
+                "message": "No execution failures required hard-guardrail review",
+                "hard_guardrail_decision": decision,
+            }
+
+        guardrails = update_hard_guardrails_from_failures(
+            current_guardrails=state["guardrails"],
+            failed_evaluations=failures,
+            parameter_space=state["search_space"],
+            iteration=iteration,
+            model=getattr(args, "tuning_llm", None),
+            api_base=getattr(args, "analysis_api_base", None),
+        )
+        decision = guardrails.get("metadata", {}).get("failure_update", {})
+        logger.info(
+            "event=hard_guardrails_updated_from_failures iteration=%d failures=%d "
+            "added=%s status=%s",
+            iteration,
+            len(failures),
+            decision.get("added_guardrail_ids", []),
+            decision.get("status", "unknown"),
+        )
+        return {
+            "message": "Execution-failure hard-guardrail review completed",
+            "guardrails": guardrails,
+            "hard_guardrail_decision": decision,
+        }
+    finally:
+        logger.info(
+            "event=hard_guardrail_update_timer elapsed_seconds=%.6f",
+            perf_counter() - start_time,
+        )
+
+
+def route_after_hard_guardrail_update(state: GraphState) -> str:
+    """Retry tuning unless the failed batch consumed the evaluation budget."""
+    if len(state["evaluation_history"]) >= state["evaluation_budget"]:
+        return "budget_exhausted"
+    return "retry"
+
+
 def trend_analysis(state: GraphState) -> GraphState:
-    """Run the trend tool and pass its verdict to the next tuning iteration."""
+    """Analyze the just-evaluated batch without completing the iteration yet."""
     start_time = perf_counter()
     try:
         kernel = state["app_config"]["kernel"]
@@ -479,7 +676,6 @@ def trend_analysis(state: GraphState) -> GraphState:
         return {
             "message": f"Trend analysis completed for iteration {state['iteration']}",
             "trend_analysis": result,
-            "iteration": state["iteration"] + 1,
         }
     finally:
         logger.info(
@@ -488,8 +684,47 @@ def trend_analysis(state: GraphState) -> GraphState:
         )
 
 
-def route_after_trend_analysis(state: GraphState) -> str:
-    """Continue the feedback cycle while execution and budgets permit it."""
+def soft_guardrail_update(state: GraphState) -> GraphState:
+    """Apply trend-based soft guardrails, then mark this iteration complete."""
+    start_time = perf_counter()
+    completed_iteration = state["iteration"] + 1
+    try:
+        guardrails = update_soft_guardrails_from_trends(
+            current_guardrails=state["guardrails"],
+            trend_analysis=state["trend_analysis"],
+            evaluation_history=state["evaluation_history"],
+            parameter_space=state["search_space"],
+            iteration=completed_iteration,
+            model=getattr(args, "tuning_llm", None),
+            api_base=getattr(args, "analysis_api_base", None),
+        )
+        decision = guardrails.get("metadata", {}).get("trend_update", {})
+        logger.info(
+            "event=tuning_iteration_completed iteration=%d "
+            "soft_guardrails=%d updated=%s status=%s",
+            completed_iteration,
+            len(guardrails.get("soft_guardrails", [])),
+            decision.get("updated_guardrail_ids", []),
+            decision.get("status", "unknown"),
+        )
+        return {
+            "message": (
+                f"Tuning iteration {completed_iteration} completed after trend "
+                "analysis and soft-guardrail update"
+            ),
+            "guardrails": guardrails,
+            "soft_guardrail_decision": decision,
+            "iteration": completed_iteration,
+        }
+    finally:
+        logger.info(
+            "event=soft_guardrail_update_timer elapsed_seconds=%.6f",
+            perf_counter() - start_time,
+        )
+
+
+def route_after_soft_guardrail_update(state: GraphState) -> str:
+    """Continue the feedback cycle after a fully completed iteration."""
     if getattr(args, "tuning_type", "offline") != "online":
         return "stop"
     if state["iteration"] >= state["max_iterations"]:
@@ -499,6 +734,11 @@ def route_after_trend_analysis(state: GraphState) -> str:
     if not state.get("tuning", {}).get("configurations"):
         return "stop"
     return "continue"
+
+
+def route_after_trend_analysis(state: GraphState) -> str:
+    """Backward-compatible alias for the post-iteration router."""
+    return route_after_soft_guardrail_update(state)
 
 
 def orchestrator(state: GraphState) -> GraphState:
@@ -582,6 +822,14 @@ def build_graph():
         logged_node("trend_analysis", trend_analysis),
     )
     builder.add_node(
+        "hard_guardrail_update",
+        logged_node("hard_guardrail_update", hard_guardrail_update),
+    )
+    builder.add_node(
+        "soft_guardrail_update",
+        logged_node("soft_guardrail_update", soft_guardrail_update),
+    )
+    builder.add_node(
         "orchestrator",
         logged_node("orchestrator", orchestrator),
     )
@@ -593,10 +841,26 @@ def build_graph():
     builder.add_edge("code_site_extraction", "analysis_and_synthesis")
     builder.add_edge("analysis_and_synthesis", "guardrail")
     builder.add_edge("guardrail", "tuning")
-    builder.add_edge("tuning", "trend_analysis")
     builder.add_conditional_edges(
-        "trend_analysis",
-        route_after_trend_analysis,
+        "tuning",
+        route_after_tuning,
+        {
+            "execution_failure": "hard_guardrail_update",
+            "evaluated": "trend_analysis",
+        },
+    )
+    builder.add_conditional_edges(
+        "hard_guardrail_update",
+        route_after_hard_guardrail_update,
+        {
+            "retry": "tuning",
+            "budget_exhausted": "trend_analysis",
+        },
+    )
+    builder.add_edge("trend_analysis", "soft_guardrail_update")
+    builder.add_conditional_edges(
+        "soft_guardrail_update",
+        route_after_soft_guardrail_update,
         {
             "continue": "tuning",
             "stop": "orchestrator",
@@ -623,6 +887,17 @@ def main():
         help=(
             "Base path for timestamped framework log files "
             "(default: logs/laser.log)"
+        ),
+    )
+    parser.add_argument(
+        "--evaluation-csv",
+        "--evaluation_csv",
+        dest="evaluation_csv",
+        type=str,
+        default=None,
+        help=(
+            "CSV path for tuning configurations, runtimes, and speedups "
+            "(default: a run-specific file beside the framework log)"
         ),
     )
     parser.add_argument(
@@ -682,10 +957,15 @@ def main():
     )
     parser.add_argument(
         "--max-tuning-iterations",
+        "--tuning-iterations",
         dest="max_tuning_iterations",
         type=int,
-        default=5,
-        help="Maximum cold-start plus informed tuning batches (default: 5)",
+        default=None,
+        help=(
+            "Number of complete tuning iterations, where iteration 1 is cold "
+            "start followed by trend analysis and soft-guardrail update "
+            "(default: kernel.tuning.iterations, otherwise 5)"
+        ),
     )
     parser.add_argument(
         "--evaluation-budget",
@@ -703,7 +983,18 @@ def main():
     )
     global args
     args = parser.parse_args()
-    configure_logger(args.log_file)
+    configured_logger = configure_logger(args.log_file)
+    if args.evaluation_csv is None:
+        file_handler = next(
+            handler
+            for handler in configured_logger.handlers
+            if isinstance(handler, logging.FileHandler)
+        )
+        run_log_path = Path(file_handler.baseFilename)
+        args.evaluation_csv = str(
+            run_log_path.with_name(f"{run_log_path.stem}_evaluations.csv")
+        )
+    logger.info("event=evaluation_csv_configured csv_file=%s", args.evaluation_csv)
 
     logger.info(
         "event=framework_started app_config=%s tuning_type=%s",

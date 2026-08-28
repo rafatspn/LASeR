@@ -12,13 +12,15 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.request
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
-from analysis import OpenRouterClient
+from analysis import AnalysisLLMClient, OpenRouterClient
 from logging_utils import LOGGER_NAME
 
 
@@ -28,6 +30,7 @@ _DEFAULT_MODEL = "openrouter:openai/gpt-4o-mini"
 _HARD_ORIGINS = {
     "user_provided",
     "compilation_error",
+    "execution_error",
     "guardrail_agent_reasoning",
     "preloaded_csv_failure",
     "dependency_analysis",
@@ -92,6 +95,77 @@ matching creation tool once. Do not duplicate equivalent constraints. If a
 candidate is merely uncertain, advisory, legal-but-wasteful, or unsupported,
 create nothing for it. When all evidence has been handled, respond with a
 short completion statement and make no further tool calls.
+"""
+
+
+_TREND_UPDATE_SYSTEM_PROMPT = """\
+You are the Guardrail Agent for LASeR, an HPC autotuning system. You receive
+the empirical verdict produced by the Trend Analysis Agent and decide how the
+mutable soft guardrails should change.
+
+A soft guardrail is a performance-based search hint, never a legality rule.
+Configurations outside it remain legal. Hard guardrails are reference-only and
+must never be changed here.
+
+Use action="update" only when all are true:
+- trend confidence is high;
+- at least five successful evaluations support the trend;
+- the trend is unambiguous (not complex or insufficient);
+- the proposed hint retains the current best configuration.
+
+Use action="no_change" for medium/low confidence, fewer than five evaluations,
+complex/insufficient evidence, or a hint that would discard the current best.
+Use action="expand" only when measurements show promise outside an existing
+soft boundary; set perturbation_candidate=true. Expansions are recorded for a
+future controlled-escape phase and are not applied by this update step.
+
+For a new or updated constraint, cite the empirical direction, concrete tested
+values or peak/winners, and evidence count. Output ONLY valid JSON:
+{
+  "soft_guardrail_updates": [
+    {
+      "guardrail_id": "existing SG id or empty string for a new guardrail",
+      "parameter": "parameter name or list of parameter names",
+      "action": "update | expand | no_change",
+      "previous_constraint": "existing constraint or empty string",
+      "new_constraint": "new constraint or null",
+      "reasoning": "evidence-grounded explanation",
+      "confidence": 0.0,
+      "perturbation_candidate": false,
+      "best_configuration_preserved": true
+    }
+  ],
+  "overall_reasoning": "brief summary"
+}
+No markdown or preamble.
+"""
+
+
+_FAILURE_UPDATE_SYSTEM_PROMPT = """\
+You are the Guardrail Agent for LASeR, an HPC autotuning system. One or more
+concrete configurations failed while LASeR tried to compile or run them after
+configuration generation.
+
+Your only task in this mode is to decide whether the failures establish a new
+immutable hard guardrail. Invoke create_hard_guardrail for every warranted,
+non-duplicate rule. Do not create or modify soft guardrails.
+
+Rules:
+- A hard guardrail must describe a configuration that can fail compilation,
+  launch, or runtime, or produce an invalid result.
+- Prefer the narrowest rule supported by the evidence. A single failure usually
+  supports excluding only that exact parameter combination unless its diagnostic
+  proves a broader parameter rule.
+- Do not turn transient infrastructure errors, missing baseline data, or mere
+  performance degradation into hard guardrails.
+- Use origin="execution_error" for a runtime/launch failure and
+  origin="compilation_error" when the diagnostic specifically identifies a
+  compilation failure.
+- Existing hard guardrails are immutable and must be preserved. Do not duplicate
+  an equivalent existing rule.
+
+When every failure has been considered, respond with a short completion
+statement and make no further tool calls.
 """
 
 
@@ -317,6 +391,351 @@ def create_soft_guardrail(
     }
 
 
+def update_hard_guardrails_from_failures(
+    *,
+    current_guardrails: dict[str, Any],
+    failed_evaluations: list[dict[str, Any]],
+    parameter_space: dict[str, Any],
+    iteration: int,
+    client: GuardrailLLMClient | None = None,
+    model: str | None = None,
+    api_base: str | None = None,
+    temperature: float = 0.0,
+    max_tokens: int = 4096,
+    max_steps: int = 16,
+    retries: int = 3,
+    retry_base_seconds: float = 1.0,
+) -> dict[str, Any]:
+    """Add hard guardrails supported by post-generation execution failures.
+
+    Existing hard and soft guardrails are preserved. The guardrail LLM is only
+    called when at least one configuration from the current batch has an
+    ``execution_failed`` status, and it is exposed only the hard-guardrail tool.
+    """
+    snapshot = deepcopy(current_guardrails)
+    snapshot.setdefault("hard_guardrails", [])
+    snapshot.setdefault("soft_guardrails", [])
+    snapshot.setdefault("metadata", {})
+    failures = [
+        deepcopy(record)
+        for record in failed_evaluations
+        if isinstance(record, dict)
+        and str(record.get("status") or "").lower() == "execution_failed"
+    ]
+    effective_model = (
+        model
+        or os.getenv("LASER_GUARDRAIL_MODEL")
+        or os.getenv("LASER_ANALYSIS_MODEL", _DEFAULT_MODEL)
+    )
+
+    if not failures:
+        snapshot["metadata"]["failure_update"] = {
+            "status": "no_failures",
+            "iteration": iteration,
+            "model": effective_model,
+            "failed_evaluations": 0,
+            "added_guardrail_ids": [],
+            "total_tokens": 0,
+            "llm_calls": 0,
+            "tool_calls": 0,
+            "elapsed_seconds": 0.0,
+        }
+        return snapshot
+
+    llm = client or OpenRouterToolClient(
+        model_spec=effective_model,
+        base_url=api_base,
+    )
+    prompt = _build_failure_update_prompt(
+        current_guardrails=snapshot,
+        failed_evaluations=failures,
+        parameter_space=parameter_space,
+        iteration=iteration,
+    )
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": _FAILURE_UPDATE_SYSTEM_PROMPT},
+        {"role": "user", "content": prompt},
+    ]
+    hard_guardrails = snapshot["hard_guardrails"]
+    parameter_names = set(parameter_space)
+    added_ids: list[str] = []
+    total_tokens = 0
+    llm_calls = 0
+    tool_calls = 0
+    completion_message = ""
+    started = time.monotonic()
+    status = "ok"
+    error_text = ""
+
+    logger.info(
+        "event=hard_guardrail_failure_update_started iteration=%d failures=%d "
+        "model=%s",
+        iteration,
+        len(failures),
+        llm.model_spec,
+    )
+
+    try:
+        for _step in range(1, max(max_steps, 1) + 1):
+            message, tokens, attempts = _call_with_retry(
+                client=llm,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                retries=retries,
+                retry_base_seconds=retry_base_seconds,
+                tools=[GUARDRAIL_TOOLS[0]],
+            )
+            llm_calls += attempts
+            total_tokens += tokens
+            assistant_message = _assistant_message(message)
+            messages.append(assistant_message)
+            pending_calls = assistant_message.get("tool_calls") or []
+
+            if not pending_calls:
+                completion_message = str(assistant_message.get("content") or "")
+                break
+
+            for raw_call in pending_calls:
+                tool_calls += 1
+                call_id, tool_name, arguments = _parse_tool_call(raw_call)
+                before_count = len(hard_guardrails)
+                try:
+                    if tool_name != "create_hard_guardrail":
+                        raise ValueError(
+                            "failure feedback can only create hard guardrails"
+                        )
+                    result = _execute_tool(
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        parameter_names=parameter_names,
+                        phase="evaluation_feedback",
+                        successful_evaluations=0,
+                        hard_guardrails=hard_guardrails,
+                        soft_guardrails=snapshot["soft_guardrails"],
+                    )
+                    if len(hard_guardrails) > before_count:
+                        added_ids.append(result["id"])
+                    response = {"ok": True, "guardrail": result}
+                    logger.info(
+                        "event=hard_guardrail_failure_tool_completed "
+                        "guardrail_id=%s",
+                        result["id"],
+                    )
+                except Exception as error:
+                    response = {"ok": False, "error": str(error)}
+                    logger.warning(
+                        "event=hard_guardrail_failure_tool_rejected error=%s",
+                        error,
+                    )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": tool_name,
+                        "content": json.dumps(response, default=str),
+                    }
+                )
+        else:
+            raise GuardrailAgentError(
+                "hard-guardrail failure update exceeded its tool-call step limit"
+            )
+    except Exception as error:
+        status = "error"
+        error_text = str(error)
+        logger.warning(
+            "event=hard_guardrail_failure_update_failed iteration=%d error=%s",
+            iteration,
+            error,
+        )
+
+    snapshot["timestamp"] = datetime.now(timezone.utc).isoformat()
+    snapshot["metadata"]["failure_update"] = {
+        "status": status,
+        "iteration": iteration,
+        "model": llm.model_spec,
+        "failed_evaluations": len(failures),
+        "added_guardrail_ids": added_ids,
+        "total_tokens": total_tokens,
+        "llm_calls": llm_calls,
+        "tool_calls": tool_calls,
+        "elapsed_seconds": time.monotonic() - started,
+        "agent_completion": completion_message,
+    }
+    if error_text:
+        snapshot["metadata"]["failure_update"]["error"] = error_text
+    logger.info(
+        "event=hard_guardrail_failure_update_completed iteration=%d status=%s "
+        "added=%s",
+        iteration,
+        status,
+        added_ids,
+    )
+    return snapshot
+
+
+def update_soft_guardrails_from_trends(
+    *,
+    current_guardrails: dict[str, Any],
+    trend_analysis: dict[str, Any],
+    evaluation_history: list[dict[str, Any]],
+    parameter_space: dict[str, Any],
+    iteration: int,
+    client: AnalysisLLMClient | None = None,
+    model: str | None = None,
+    api_base: str | None = None,
+    temperature: float = 0.0,
+    max_tokens: int = 4096,
+    timeout_seconds: float = 120,
+    retries: int = 3,
+    retry_base_seconds: float = 1.0,
+) -> dict[str, Any]:
+    """Apply SAGA-style trend decisions to LASeR's soft guardrail snapshot.
+
+    The trend agent detects empirical patterns. This guardrail step is a
+    separate decision boundary: it receives those patterns, the existing
+    guardrails, and the best measured configuration, then produces
+    update/expand/no-change decisions. Only validated ``update`` decisions are
+    applied. Existing hard guardrails are copied unchanged.
+    """
+    snapshot = deepcopy(current_guardrails)
+    snapshot.setdefault("hard_guardrails", [])
+    snapshot.setdefault("soft_guardrails", [])
+    snapshot.setdefault("metadata", {})
+    parameter_trends = _mapping(trend_analysis.get("parameter_trends"))
+    eligible = {
+        name: trend
+        for name, trend in parameter_trends.items()
+        if name in parameter_space and _trend_supports_soft_update(trend)
+    }
+    best_config, best_speedup = _best_successful_configuration(evaluation_history)
+    effective_model = (
+        model
+        or os.getenv("LASER_GUARDRAIL_MODEL")
+        or os.getenv("LASER_ANALYSIS_MODEL", _DEFAULT_MODEL)
+    )
+    started = time.monotonic()
+
+    if not eligible:
+        snapshot["metadata"]["trend_update"] = {
+            "status": "no_change",
+            "iteration": iteration,
+            "model": effective_model,
+            "total_tokens": 0,
+            "attempts": 0,
+            "elapsed_seconds": 0.0,
+            "updated_guardrail_ids": [],
+            "perturbation_candidates": [],
+            "soft_guardrail_updates": _no_change_decisions(
+                parameter_trends, parameter_space
+            ),
+            "overall_reasoning": (
+                "No parameter had high-confidence, unambiguous trend evidence "
+                "from at least five successful evaluations."
+            ),
+        }
+        return snapshot
+
+    prompt = _build_trend_update_prompt(
+        current_guardrails=snapshot,
+        trend_analysis=trend_analysis,
+        best_config=best_config,
+        best_speedup=best_speedup,
+    )
+    total_tokens = 0
+    attempts = 0
+    raw_decision: dict[str, Any] | None = None
+    error_text = ""
+
+    try:
+        llm = client or OpenRouterClient(
+            model_spec=effective_model,
+            base_url=api_base,
+            timeout_seconds=timeout_seconds,
+        )
+        current_prompt = prompt
+        for attempt in range(1, max(retries, 1) + 1):
+            attempts = attempt
+            try:
+                response, tokens = llm.chat(
+                    prompt=current_prompt,
+                    system=_TREND_UPDATE_SYSTEM_PROMPT,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+                total_tokens += tokens
+                raw_decision = _extract_json_object(response)
+                break
+            except Exception as error:
+                error_text = str(error)
+                logger.warning(
+                    "event=soft_guardrail_trend_retry iteration=%d attempt=%d "
+                    "error=%s",
+                    iteration,
+                    attempt,
+                    error,
+                )
+                current_prompt = (
+                    prompt
+                    + "\n\nYour previous response was invalid: "
+                    + str(error)
+                    + "\nReturn only corrected JSON matching the exact schema."
+                )
+                if attempt < max(retries, 1):
+                    time.sleep(retry_base_seconds * (2 ** (attempt - 1)))
+    except Exception as error:
+        error_text = str(error)
+        logger.warning(
+            "event=soft_guardrail_trend_client_unavailable iteration=%d error=%s",
+            iteration,
+            error,
+        )
+
+    fallback = raw_decision is None
+    if fallback:
+        raw_decision = _fallback_trend_decision(
+            eligible=eligible,
+            best_config=best_config,
+            current_soft_guardrails=snapshot["soft_guardrails"],
+        )
+
+    decisions, overall_reasoning = _normalize_trend_decision(
+        raw_decision,
+        parameter_trends=parameter_trends,
+        parameter_space=parameter_space,
+        current_soft_guardrails=snapshot["soft_guardrails"],
+        best_config=best_config,
+    )
+    updated_ids, perturbation_candidates = _apply_soft_guardrail_decisions(
+        snapshot["soft_guardrails"],
+        decisions=decisions,
+        iteration=iteration,
+    )
+    snapshot["timestamp"] = datetime.now(timezone.utc).isoformat()
+    snapshot["metadata"]["trend_update"] = {
+        "status": "fallback" if fallback else "ok",
+        "iteration": iteration,
+        "model": getattr(client, "model_spec", effective_model),
+        "total_tokens": total_tokens,
+        "attempts": attempts,
+        "elapsed_seconds": time.monotonic() - started,
+        "updated_guardrail_ids": updated_ids,
+        "perturbation_candidates": perturbation_candidates,
+        "soft_guardrail_updates": decisions,
+        "overall_reasoning": overall_reasoning,
+    }
+    if error_text:
+        snapshot["metadata"]["trend_update"]["error"] = error_text
+    logger.info(
+        "event=soft_guardrail_trend_update_completed iteration=%d status=%s "
+        "updated=%s",
+        iteration,
+        snapshot["metadata"]["trend_update"]["status"],
+        updated_ids,
+    )
+    return snapshot
+
+
 def generate_guardrails(
     *,
     app_config: dict[str, Any],
@@ -540,6 +959,33 @@ def _build_agent_prompt(
     )
 
 
+def _build_failure_update_prompt(
+    *,
+    current_guardrails: dict[str, Any],
+    failed_evaluations: list[dict[str, Any]],
+    parameter_space: dict[str, Any],
+    iteration: int,
+) -> str:
+    payload = {
+        "phase": "post_execution_failure",
+        "iteration": iteration,
+        "parameter_space": parameter_space,
+        "existing_hard_guardrails": (
+            current_guardrails.get("hard_guardrails") or []
+        ),
+        "soft_guardrails_reference_only": (
+            current_guardrails.get("soft_guardrails") or []
+        ),
+        "failed_evaluations": failed_evaluations,
+    }
+    return (
+        "Inspect these concrete configuration failures. Create only the narrowest "
+        "new hard guardrails justified by their diagnostics. If a failure is "
+        "transient or does not establish a legality rule, create nothing.\n\n"
+        + json.dumps(payload, indent=2, default=str)
+    )
+
+
 def _call_with_retry(
     *,
     client: GuardrailLLMClient,
@@ -548,13 +994,14 @@ def _call_with_retry(
     max_tokens: int,
     retries: int,
     retry_base_seconds: float,
+    tools: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], int, int]:
     last_error: Exception | None = None
     for attempt in range(1, max(retries, 1) + 1):
         try:
             message, tokens = client.chat_with_tools(
                 messages=messages,
-                tools=GUARDRAIL_TOOLS,
+                tools=tools or GUARDRAIL_TOOLS,
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
@@ -698,6 +1145,357 @@ def _successful_evaluation_count(history: list[dict[str, Any]]) -> int:
         if isinstance(speedup, (int, float)) and not isinstance(speedup, bool):
             count += 1
     return count
+
+
+def _trend_supports_soft_update(value: Any) -> bool:
+    trend = _mapping(value)
+    return (
+        str(trend.get("confidence") or "").lower() == "high"
+        and _trend_evaluation_count(trend) >= 5
+        and trend.get("observed_trend")
+        in {"increasing", "decreasing", "peaked", "categorical_win"}
+    )
+
+
+def _best_successful_configuration(
+    history: list[dict[str, Any]],
+) -> tuple[dict[str, Any], float | None]:
+    candidates: list[dict[str, Any]] = []
+    for record in history:
+        if not isinstance(record, dict):
+            continue
+        if record.get("status") not in (None, "success"):
+            continue
+        speedup = record.get("speedup")
+        parameters = record.get("parameters") or record.get("configuration")
+        if (
+            isinstance(speedup, (int, float))
+            and not isinstance(speedup, bool)
+            and isinstance(parameters, dict)
+        ):
+            candidates.append({"speedup": float(speedup), "parameters": parameters})
+    if not candidates:
+        return {}, None
+    best = max(candidates, key=lambda item: item["speedup"])
+    return deepcopy(best["parameters"]), best["speedup"]
+
+
+def _build_trend_update_prompt(
+    *,
+    current_guardrails: dict[str, Any],
+    trend_analysis: dict[str, Any],
+    best_config: dict[str, Any],
+    best_speedup: float | None,
+) -> str:
+    payload = {
+        "current_soft_guardrails": current_guardrails.get("soft_guardrails") or [],
+        "hard_guardrails_reference_only": (
+            current_guardrails.get("hard_guardrails") or []
+        ),
+        "best_configuration": best_config,
+        "best_speedup": best_speedup,
+        "trend_analysis": trend_analysis,
+    }
+    return (
+        "For each parameter trend, decide update, expand, or no_change. If no "
+        "soft guardrail exists for a parameter, use an empty guardrail_id and "
+        "previous_constraint; a validated update will create it.\n\n"
+        + json.dumps(payload, indent=2, default=str)
+    )
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError("trend guardrail decision must be a JSON object")
+    return parsed
+
+
+def _no_change_decisions(
+    parameter_trends: dict[str, Any],
+    parameter_space: dict[str, Any],
+) -> list[dict[str, Any]]:
+    decisions: list[dict[str, Any]] = []
+    for name, trend_value in parameter_trends.items():
+        if name not in parameter_space:
+            continue
+        trend = _mapping(trend_value)
+        decisions.append(
+            {
+                "guardrail_id": "",
+                "parameter": name,
+                "action": "no_change",
+                "previous_constraint": "",
+                "new_constraint": None,
+                "reasoning": (
+                    f"Trend is {trend.get('observed_trend', 'insufficient')} with "
+                    f"{trend.get('confidence', 'low')} confidence from "
+                    f"{_trend_evaluation_count(trend)} evaluations."
+                ),
+                "confidence": _confidence_number(trend.get("confidence")),
+                "perturbation_candidate": False,
+                "best_configuration_preserved": True,
+            }
+        )
+    return decisions
+
+
+def _fallback_trend_decision(
+    *,
+    eligible: dict[str, dict[str, Any]],
+    best_config: dict[str, Any],
+    current_soft_guardrails: list[dict[str, Any]],
+) -> dict[str, Any]:
+    updates: list[dict[str, Any]] = []
+    for name, trend in eligible.items():
+        existing = _soft_guardrail_for_parameters(current_soft_guardrails, [name])
+        updates.append(
+            {
+                "guardrail_id": str(existing.get("id") or "") if existing else "",
+                "parameter": name,
+                "action": "update",
+                "previous_constraint": (
+                    str(existing.get("constraint") or "") if existing else ""
+                ),
+                "new_constraint": _fallback_constraint(name, trend, best_config),
+                "reasoning": (
+                    "Deterministic fallback applied the high-confidence empirical "
+                    f"{trend.get('observed_trend')} trend."
+                ),
+                "confidence": 0.85,
+                "perturbation_candidate": False,
+                "best_configuration_preserved": True,
+            }
+        )
+    return {
+        "soft_guardrail_updates": updates,
+        "overall_reasoning": (
+            "The guardrail LLM was unavailable; validated high-confidence trend "
+            "directions were converted to conservative soft hints."
+        ),
+    }
+
+
+def _fallback_constraint(
+    name: str,
+    trend: dict[str, Any],
+    best_config: dict[str, Any],
+) -> str:
+    observed = trend.get("observed_trend")
+    evidence = _trend_evaluation_count(trend)
+    if observed == "increasing":
+        focus = "Prefer higher tested legal values; lower values degraded speedup"
+    elif observed == "decreasing":
+        focus = "Prefer lower tested legal values; higher values degraded speedup"
+    elif observed == "peaked":
+        focus = f"Prefer the measured peak region {trend.get('peak_region')!r}"
+    else:
+        focus = f"Prefer empirically winning values {trend.get('winning_values')!r}"
+    best_clause = (
+        f" Retain the current best observed {name}={best_config[name]!r}."
+        if name in best_config
+        else ""
+    )
+    return f"{focus}, based on {evidence} successful evaluations.{best_clause}"
+
+
+def _normalize_trend_decision(
+    raw: dict[str, Any],
+    *,
+    parameter_trends: dict[str, Any],
+    parameter_space: dict[str, Any],
+    current_soft_guardrails: list[dict[str, Any]],
+    best_config: dict[str, Any],
+) -> tuple[list[dict[str, Any]], str]:
+    normalized: list[dict[str, Any]] = []
+    seen_parameters: set[str] = set()
+    raw_updates = raw.get("soft_guardrail_updates") or []
+    if not isinstance(raw_updates, list):
+        raw_updates = []
+
+    for raw_update in raw_updates:
+        if not isinstance(raw_update, dict):
+            continue
+        parameter_value = raw_update.get("parameter")
+        parameters = (
+            [parameter_value]
+            if isinstance(parameter_value, str)
+            else parameter_value
+        )
+        if not isinstance(parameters, list):
+            continue
+        parameters = [
+            str(name)
+            for name in parameters
+            if str(name) in parameter_space and str(name) in parameter_trends
+        ]
+        if not parameters:
+            continue
+        seen_parameters.update(parameters)
+        existing = _soft_guardrail_for_parameters(
+            current_soft_guardrails, parameters
+        )
+        action = str(raw_update.get("action") or "no_change")
+        if action not in {"update", "expand", "no_change"}:
+            action = "no_change"
+        best_preserved = raw_update.get("best_configuration_preserved") is True
+        eligible = all(
+            _trend_supports_soft_update(parameter_trends[name])
+            for name in parameters
+        )
+        new_constraint = raw_update.get("new_constraint")
+        if action == "update" and (
+            not eligible
+            or not best_preserved
+            or not isinstance(new_constraint, str)
+            or not new_constraint.strip()
+        ):
+            action = "no_change"
+            new_constraint = None
+        confidence = _bounded_confidence(raw_update.get("confidence"))
+        normalized.append(
+            {
+                "guardrail_id": (
+                    str(existing.get("id") or "")
+                    if existing
+                    else str(raw_update.get("guardrail_id") or "")
+                ),
+                "parameter": parameters[0] if len(parameters) == 1 else parameters,
+                "action": action,
+                "previous_constraint": (
+                    str(existing.get("constraint") or "") if existing else ""
+                ),
+                "new_constraint": (
+                    new_constraint.strip()
+                    if isinstance(new_constraint, str) and new_constraint.strip()
+                    else None
+                ),
+                "reasoning": _required_or_default(
+                    raw_update.get("reasoning"),
+                    "No validated trend-based soft guardrail change.",
+                ),
+                "confidence": confidence,
+                "perturbation_candidate": (
+                    action == "expand"
+                    and raw_update.get("perturbation_candidate") is True
+                ),
+                "best_configuration_preserved": best_preserved,
+            }
+        )
+
+    for name, trend in parameter_trends.items():
+        if name not in parameter_space or name in seen_parameters:
+            continue
+        normalized.extend(_no_change_decisions({name: trend}, parameter_space))
+
+    return normalized, _required_or_default(
+        raw.get("overall_reasoning"),
+        "Trend-based soft guardrail decisions completed.",
+    )
+
+
+def _apply_soft_guardrail_decisions(
+    soft_guardrails: list[dict[str, Any]],
+    *,
+    decisions: list[dict[str, Any]],
+    iteration: int,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    updated_ids: list[str] = []
+    perturbation_candidates: list[dict[str, Any]] = []
+    next_id = _next_soft_guardrail_number(soft_guardrails)
+
+    for decision in decisions:
+        if decision["action"] == "expand" and decision["perturbation_candidate"]:
+            perturbation_candidates.append(deepcopy(decision))
+            continue
+        if decision["action"] != "update":
+            continue
+        parameter = decision["parameter"]
+        parameters = [parameter] if isinstance(parameter, str) else parameter
+        existing = _soft_guardrail_for_parameters(soft_guardrails, parameters)
+        if existing is None:
+            guardrail_id = f"SG_{next_id:03d}"
+            next_id += 1
+            new_guardrail = create_soft_guardrail(
+                guardrail_id=guardrail_id,
+                parameters=parameters,
+                constraint=decision["new_constraint"],
+                confidence=decision["confidence"],
+                origin="trend_based_degradation",
+                iteration_added=iteration,
+            )
+            soft_guardrails.append(new_guardrail)
+            decision["guardrail_id"] = guardrail_id
+            updated_ids.append(guardrail_id)
+            continue
+        if existing.get("constraint") == decision["new_constraint"]:
+            continue
+        existing.setdefault("history", []).append(
+            {
+                "iteration": iteration,
+                "previous_constraint": str(existing.get("constraint") or ""),
+                "new_constraint": decision["new_constraint"],
+                "change_reason": decision["reasoning"],
+                "confidence_before": float(existing.get("confidence") or 0.0),
+                "confidence_after": decision["confidence"],
+                "trigger": "trend_update",
+            }
+        )
+        existing["constraint"] = decision["new_constraint"]
+        existing["confidence"] = decision["confidence"]
+        existing["origin"] = "trend_based_degradation"
+        decision["guardrail_id"] = str(existing.get("id") or "")
+        updated_ids.append(decision["guardrail_id"])
+    return updated_ids, perturbation_candidates
+
+
+def _soft_guardrail_for_parameters(
+    soft_guardrails: list[dict[str, Any]],
+    parameters: list[str],
+) -> dict[str, Any] | None:
+    wanted = set(parameters)
+    for guardrail in soft_guardrails:
+        if set(guardrail.get("parameters") or []) == wanted:
+            return guardrail
+    return None
+
+
+def _next_soft_guardrail_number(soft_guardrails: list[dict[str, Any]]) -> int:
+    numbers: list[int] = []
+    for guardrail in soft_guardrails:
+        match = re.fullmatch(r"SG_(\d+)", str(guardrail.get("id") or ""))
+        if match:
+            numbers.append(int(match.group(1)))
+    return max(numbers, default=0) + 1
+
+
+def _confidence_number(value: Any) -> float:
+    return {"high": 0.9, "medium": 0.6, "low": 0.3}.get(
+        str(value or "").lower(), 0.0
+    )
+
+
+def _trend_evaluation_count(trend: dict[str, Any]) -> int:
+    try:
+        return max(int(trend.get("n_evaluations") or 0), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _bounded_confidence(value: Any) -> float:
+    try:
+        return min(max(float(value), 0.0), 1.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _required_or_default(value: Any, default: str) -> str:
+    text = "" if value is None else str(value).strip()
+    return text or default
 
 
 def _mapping(value: Any) -> dict[str, Any]:

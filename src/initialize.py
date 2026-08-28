@@ -4,6 +4,7 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
+from statistics import geometric_mean
 from time import perf_counter
 from typing import Any
 
@@ -175,7 +176,7 @@ def collect_baseline_measurements(
 ) -> tuple[float | None, str]:
     """Compile once, then measure the baseline runtime and perf counters.
 
-    Warmups are discarded and the arithmetic mean of the successful measured
+    Warmups are discarded and the geometric mean of the successful measured
     runs is the baseline. The temporary executable is reused for ``perf stat``.
     """
     source_path = Path(source_file)
@@ -326,7 +327,7 @@ def measure_baseline_runtime(
     timing_pattern: str | None = None,
     timing_unit: str = "seconds",
 ) -> float | None:
-    """Return the average runtime after warmup and timed runs."""
+    """Return the geometric-mean runtime after warmup and timed runs."""
     if not Path(baseline_binary_path).exists() or baseline_runs < 1:
         return None
 
@@ -367,7 +368,9 @@ def measure_baseline_runtime(
         )
         runtimes.append(runtime)
 
-    return sum(runtimes) / len(runtimes) if runtimes else None
+    if not runtimes or any(runtime <= 0 for runtime in runtimes):
+        return None
+    return geometric_mean(runtimes)
 
 
 def collect_perf_stat(
