@@ -312,8 +312,11 @@ def tuning(state: GraphState) -> GraphState:
     """Generate and execute one cold-start or informed tuning batch."""
     start_time = perf_counter()
     try:
+        evaluation_history = state.get("evaluation_history", [])
+        iteration = state.get("iteration", 0)
+        evaluation_budget = state.get("evaluation_budget", 50)
         remaining_budget = max(
-            state["evaluation_budget"] - len(state["evaluation_history"]),
+            evaluation_budget - len(evaluation_history),
             0,
         )
         agent = TuningAgent(
@@ -336,14 +339,14 @@ def tuning(state: GraphState) -> GraphState:
             code_sites=state["code_sites"],
             source_code=state["source_code"],
             search_space_size=state["search_space_size"],
-            iteration=state["iteration"],
-            evaluation_history=state["evaluation_history"],
-            trend_analysis=state["trend_analysis"],
+            iteration=iteration,
+            evaluation_history=evaluation_history,
+            trend_analysis=state.get("trend_analysis", {}),
         )
         logger.info(
             "event=configurations_generated phase=%s iteration=%d count=%d status=%s",
             tuning_result["phase"],
-            state["iteration"],
+            iteration,
             len(tuning_result["configurations"]),
             tuning_result["metadata"]["status"],
         )
@@ -426,23 +429,23 @@ def tuning(state: GraphState) -> GraphState:
                 else 0
             ),
         }
-        evaluation_history = [
-            *state["evaluation_history"],
+        updated_history = [
+            *evaluation_history,
             *(
                 {
                     **configuration,
-                    "iteration": state["iteration"],
+                    "iteration": iteration,
                 }
                 for configuration in tuning_result["configurations"]
             ),
         ]
         return {
             "message": (
-                f"Tuning iteration {state['iteration']} generation and execution "
+                f"Tuning iteration {iteration} generation and execution "
                 "completed"
             ),
             "tuning": tuning_result,
-            "evaluation_history": evaluation_history,
+            "evaluation_history": updated_history,
         }
     finally:
         logger.info(
