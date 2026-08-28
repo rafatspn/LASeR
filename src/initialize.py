@@ -171,6 +171,7 @@ def collect_baseline_measurements(
     timing_unit: str = "seconds",
     fixed_environment: dict[str, Any] | None = None,
     clear_environment_prefix: str | None = None,
+    collect_performance_counters: bool = True,
 ) -> tuple[float | None, str]:
     """Compile once, then measure the baseline runtime and perf counters.
 
@@ -231,14 +232,87 @@ def collect_baseline_measurements(
                 timing_pattern=timing_pattern,
                 timing_unit=timing_unit,
             )
-            perf_stat = collect_perf_stat(
-                str(baseline_binary),
-                run_args=run_args,
-                environment=process_environment,
-            )
+            perf_stat = ""
+            if collect_performance_counters:
+                perf_stat = collect_perf_stat(
+                    str(baseline_binary),
+                    run_args=run_args,
+                    environment=process_environment,
+                )
             return baseline_runtime, perf_stat
     except (OSError, subprocess.SubprocessError):
         return None, ""
+
+
+def collect_configuration_runtime(
+    app_config: dict[str, Any],
+    parameters: dict[str, Any],
+    compiler: str = "gcc",
+) -> float | None:
+    """Compile and time one env-var configuration using the baseline runner.
+
+    The parameter-to-process translation mirrors SAGA's env-var execution
+    path: compiler parameters extend the source's base flags, environment
+    parameters become per-run overrides, and CLI parameters become
+    ``--name value`` arguments. Configuration runs use ``timed_runs`` while
+    retaining the baseline warmup and timing settings.
+    """
+    kernel_config = app_config["kernel"]
+    source_config = kernel_config["source"]
+    execution_config = kernel_config.get("execution", {})
+
+    if execution_config.get("parameter_passing") != "env_vars":
+        raise ValueError(
+            "Configuration execution currently requires "
+            "execution.parameter_passing: env_vars"
+        )
+
+    compile_flags = list(source_config.get("compile_flags", []))
+    compiler_flag_map = execution_config.get("compiler_flag_map", {})
+    for parameter_name in execution_config.get("compiler_flag_parameters", []):
+        value = str(parameters.get(parameter_name, ""))
+        mapped_flag = compiler_flag_map.get(parameter_name, {}).get(value, "")
+        if isinstance(mapped_flag, list):
+            compile_flags.extend(str(flag) for flag in mapped_flag if flag)
+        elif mapped_flag:
+            compile_flags.append(str(mapped_flag))
+
+    environment = {
+        parameter_name: str(parameters[parameter_name])
+        for parameter_name in execution_config.get("env_var_parameters", [])
+        if parameter_name in parameters
+    }
+
+    run_args = list(execution_config.get("run_args", []))
+    for parameter_name in execution_config.get("cli_arg_parameters", []):
+        value = parameters.get(parameter_name)
+        if value is None:
+            continue
+        if isinstance(value, list):
+            value = ",".join(str(item) for item in value)
+        run_args.extend([f"--{parameter_name}", str(value)])
+
+    runtime, _ = collect_baseline_measurements(
+        source_file=source_config["file"],
+        compile_flags=compile_flags,
+        include_dirs=source_config.get("include_dirs", []),
+        run_args=run_args,
+        environment=environment,
+        compiler=compiler,
+        baseline_runs=execution_config.get(
+            "timed_runs",
+            execution_config.get("baseline_runs", 1),
+        ),
+        warmup_runs=execution_config.get("warmup_runs", 0),
+        timeout_seconds=execution_config.get("timeout_seconds", 120),
+        timing_method=execution_config.get("timing_method", "internal"),
+        timing_pattern=execution_config.get("timing_pattern"),
+        timing_unit=execution_config.get("timing_unit", "seconds"),
+        fixed_environment=execution_config.get("fixed_env", {}),
+        clear_environment_prefix=execution_config.get("clear_env_prefix"),
+        collect_performance_counters=False,
+    )
+    return runtime
 
 
 def measure_baseline_runtime(

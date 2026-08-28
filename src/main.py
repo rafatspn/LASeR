@@ -16,6 +16,7 @@ from synthesis import SynthesisError, placeholder_synthesis, synthesize_paramete
 from tuning_agent import TuningAgent
 from initialize import (
     collect_baseline_measurements,
+    collect_configuration_runtime,
     generate_compiler_details,
     get_hardware_details,
     get_search_space_size,
@@ -44,6 +45,12 @@ class GraphState(TypedDict):
     synthesis: dict[str, Any]
     guardrails: dict[str, Any]
     tuning: dict[str, Any]
+    evaluation_history: list[dict[str, Any]]
+    trend_analysis: dict[str, Any]
+    iteration: int
+    max_iterations: int
+    evaluation_budget: int
+    trend_window: int
 
 
 def start_node(state: GraphState) -> GraphState:
@@ -148,6 +155,16 @@ def initialization_node(state: GraphState) -> GraphState:
             "compiler_report": compiler_report,
             "perf_stat": perf_stat,
             "baseline_runtime": baseline_runtime,
+            "evaluation_history": [],
+            "trend_analysis": {},
+            "iteration": 0,
+            "max_iterations": max(
+                int(getattr(args, "max_tuning_iterations", 5)), 1
+            ),
+            "evaluation_budget": max(
+                int(getattr(args, "evaluation_budget", 50)), 1
+            ),
+            "trend_window": max(int(getattr(args, "trend_window", 10)), 3),
         }
     finally:
         elapsed_seconds = perf_counter() - start_time
@@ -292,11 +309,18 @@ def guardrail(state: GraphState) -> GraphState:
 
 
 def tuning(state: GraphState) -> GraphState:
-    """Generate the initial configuration batch with the tuning agent."""
+    """Generate and execute one cold-start or informed tuning batch."""
     start_time = perf_counter()
     try:
+        remaining_budget = max(
+            state["evaluation_budget"] - len(state["evaluation_history"]),
+            0,
+        )
         agent = TuningAgent(
-            batch_size=getattr(args, "cold_start_batch_size", 10),
+            batch_size=min(
+                getattr(args, "cold_start_batch_size", 10),
+                remaining_budget,
+            ),
             model=getattr(args, "tuning_llm", None),
             api_base=getattr(args, "analysis_api_base", None),
         )
@@ -312,21 +336,166 @@ def tuning(state: GraphState) -> GraphState:
             code_sites=state["code_sites"],
             source_code=state["source_code"],
             search_space_size=state["search_space_size"],
+            iteration=state["iteration"],
+            evaluation_history=state["evaluation_history"],
+            trend_analysis=state["trend_analysis"],
         )
         logger.info(
-            "event=cold_start_configurations_generated count=%d status=%s",
+            "event=configurations_generated phase=%s iteration=%d count=%d status=%s",
+            tuning_result["phase"],
+            state["iteration"],
             len(tuning_result["configurations"]),
             tuning_result["metadata"]["status"],
         )
+
+        baseline_runtime = state["baseline_runtime"]
+        execution_config = state["app_config"]["kernel"].get("execution", {})
+        compiler = getattr(args, "compiler", None) or execution_config.get(
+            "compiler",
+            "gcc",
+        )
+        compiler = shutil.which(compiler) or compiler
+        online_tuning = getattr(args, "tuning_type", "online") == "online"
+
+        successful_executions = 0
+        for configuration in tuning_result["configurations"]:
+            configuration["runtime_seconds"] = None
+            configuration["speedup"] = None
+            configuration["error_message"] = None
+
+            if not online_tuning:
+                configuration["status"] = "not_executed"
+                configuration["error_message"] = (
+                    "Live configuration execution is disabled in offline mode"
+                )
+                continue
+            if baseline_runtime is None or baseline_runtime <= 0:
+                configuration["status"] = "baseline_unavailable"
+                configuration["error_message"] = (
+                    "A positive default runtime is required to calculate speedup"
+                )
+                continue
+
+            try:
+                runtime = collect_configuration_runtime(
+                    app_config=state["app_config"],
+                    parameters=configuration["parameters"],
+                    compiler=compiler,
+                )
+            except (KeyError, TypeError, ValueError) as error:
+                configuration["status"] = "execution_failed"
+                configuration["error_message"] = str(error)
+                logger.warning(
+                    "event=configuration_execution_failed config_id=%s error=%s",
+                    configuration.get("config_id", "unknown"),
+                    error,
+                )
+                continue
+
+            if runtime is None or runtime <= 0:
+                configuration["status"] = "execution_failed"
+                configuration["error_message"] = (
+                    "Configuration compilation or execution failed"
+                )
+                logger.warning(
+                    "event=configuration_execution_failed config_id=%s",
+                    configuration.get("config_id", "unknown"),
+                )
+                continue
+
+            configuration["status"] = "success"
+            configuration["runtime_seconds"] = runtime
+            configuration["speedup"] = baseline_runtime / runtime
+            successful_executions += 1
+            logger.info(
+                "event=configuration_executed config_id=%s "
+                "runtime_seconds=%.6f speedup=%.6f",
+                configuration.get("config_id", "unknown"),
+                runtime,
+                configuration["speedup"],
+            )
+
+        tuning_result["metadata"]["execution"] = {
+            "attempted": (
+                len(tuning_result["configurations"]) if online_tuning else 0
+            ),
+            "successful": successful_executions,
+            "failed": (
+                len(tuning_result["configurations"]) - successful_executions
+                if online_tuning
+                else 0
+            ),
+        }
+        evaluation_history = [
+            *state["evaluation_history"],
+            *(
+                {
+                    **configuration,
+                    "iteration": state["iteration"],
+                }
+                for configuration in tuning_result["configurations"]
+            ),
+        ]
         return {
-            "message": "Cold-start configuration generation completed",
+            "message": (
+                f"Tuning iteration {state['iteration']} generation and execution "
+                "completed"
+            ),
             "tuning": tuning_result,
+            "evaluation_history": evaluation_history,
         }
     finally:
         logger.info(
             "event=tuning_timer elapsed_seconds=%.6f",
             perf_counter() - start_time,
         )
+
+
+def trend_analysis(state: GraphState) -> GraphState:
+    """Run the trend tool and pass its verdict to the next tuning iteration."""
+    start_time = perf_counter()
+    try:
+        kernel = state["app_config"]["kernel"]
+        recent_history = state["evaluation_history"][-state["trend_window"] :]
+        tuning_agent = TuningAgent(
+            model=getattr(args, "tuning_llm", None),
+            api_base=getattr(args, "analysis_api_base", None),
+        )
+        result = tuning_agent.analyze_trends(
+            evaluation_history=recent_history,
+            parameter_space=state["search_space"],
+            kernel_name=str(kernel.get("name") or "unknown"),
+            iteration=state["iteration"],
+        )
+        logger.info(
+            "event=trend_analysis_generated iteration=%d evaluations=%d status=%s",
+            state["iteration"],
+            result["n_evaluations_analyzed"],
+            result["metadata"]["status"],
+        )
+        return {
+            "message": f"Trend analysis completed for iteration {state['iteration']}",
+            "trend_analysis": result,
+            "iteration": state["iteration"] + 1,
+        }
+    finally:
+        logger.info(
+            "event=trend_analysis_timer elapsed_seconds=%.6f",
+            perf_counter() - start_time,
+        )
+
+
+def route_after_trend_analysis(state: GraphState) -> str:
+    """Continue the feedback cycle while execution and budgets permit it."""
+    if getattr(args, "tuning_type", "offline") != "online":
+        return "stop"
+    if state["iteration"] >= state["max_iterations"]:
+        return "stop"
+    if len(state["evaluation_history"]) >= state["evaluation_budget"]:
+        return "stop"
+    if not state.get("tuning", {}).get("configurations"):
+        return "stop"
+    return "continue"
 
 
 def orchestrator(state: GraphState) -> GraphState:
@@ -406,6 +575,10 @@ def build_graph():
         logged_node("tuning", tuning),
     )
     builder.add_node(
+        "trend_analysis",
+        logged_node("trend_analysis", trend_analysis),
+    )
+    builder.add_node(
         "orchestrator",
         logged_node("orchestrator", orchestrator),
     )
@@ -417,7 +590,15 @@ def build_graph():
     builder.add_edge("code_site_extraction", "analysis_and_synthesis")
     builder.add_edge("analysis_and_synthesis", "guardrail")
     builder.add_edge("guardrail", "tuning")
-    builder.add_edge("tuning", "orchestrator")
+    builder.add_edge("tuning", "trend_analysis")
+    builder.add_conditional_edges(
+        "trend_analysis",
+        route_after_trend_analysis,
+        {
+            "continue": "tuning",
+            "stop": "orchestrator",
+        },
+    )
     builder.add_edge("orchestrator", "end")
     builder.add_edge("end", END)
 
@@ -492,9 +673,30 @@ def main():
         type=int,
         default=10,
         help=(
-            "Number of initial configurations proposed by the tuning agent "
+            "Maximum configurations proposed per cold-start or informed batch "
             "(default: 10)"
         ),
+    )
+    parser.add_argument(
+        "--max-tuning-iterations",
+        dest="max_tuning_iterations",
+        type=int,
+        default=5,
+        help="Maximum cold-start plus informed tuning batches (default: 5)",
+    )
+    parser.add_argument(
+        "--evaluation-budget",
+        dest="evaluation_budget",
+        type=int,
+        default=50,
+        help="Maximum configurations evaluated across all batches (default: 50)",
+    )
+    parser.add_argument(
+        "--trend-window",
+        dest="trend_window",
+        type=int,
+        default=10,
+        help="Most recent evaluation records supplied to trend analysis (default: 10)",
     )
     global args
     args = parser.parse_args()
