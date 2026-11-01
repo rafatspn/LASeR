@@ -103,8 +103,8 @@ class TrendAnalysisAgent:
         model: str | None = None,
         api_base: str | None = None,
         temperature: float = 0.0,
-        max_tokens: int = 4096,
-        timeout_seconds: float = 120,
+        max_tokens: int | None = None,
+        timeout_seconds: float = 600,
         retries: int = 3,
         retry_base_seconds: float = 1.0,
     ) -> None:
@@ -152,8 +152,8 @@ def analyze_evaluation_trends(
     model: str | None = None,
     api_base: str | None = None,
     temperature: float = 0.0,
-    max_tokens: int = 4096,
-    timeout_seconds: float = 120,
+    max_tokens: int | None = None,
+    timeout_seconds: float = 600,
     retries: int = 3,
     retry_base_seconds: float = 1.0,
 ) -> dict[str, Any]:

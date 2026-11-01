@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import platform
 import re
@@ -46,14 +48,64 @@ def read_yaml_file(config_file_path):
     return config
 
 
-def read_source_codes(source_code_paths):
-    if isinstance(source_code_paths, str):
-        source_code_paths = [source_code_paths]
+_SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx"}
 
+
+def resolve_source_files(source_file: Any) -> list[Path]:
+    """Expand ``kernel.source.file`` into the source files to compile.
+
+    It may be one path or a list; directories contribute their C/C++ files
+    (sorted, non-recursive). Relative paths are resolved from the LASeR root.
+    """
+    raw_paths = source_file if isinstance(source_file, (list, tuple)) else [source_file]
+    files: list[Path] = []
+    for raw_path in raw_paths:
+        path = Path(str(raw_path))
+        if not path.is_absolute():
+            path = _LASER_ROOT / path
+        if path.is_dir():
+            files.extend(
+                sorted(
+                    child
+                    for child in path.iterdir()
+                    if child.is_file() and child.suffix in _SOURCE_SUFFIXES
+                )
+            )
+        else:
+            files.append(path)
+    return files
+
+
+def cli_flag_arguments(
+    execution_config: dict[str, Any], values: dict[str, Any]
+) -> list[str]:
+    """Return ``[flag, value, ...]`` for parameters in ``execution.cli_flag_map``.
+
+    Some benchmarks take a tuning value as a program option instead of (or in
+    addition to) an environment variable, e.g. lud's ``-n`` thread count.
+    """
+    arguments: list[str] = []
+    for parameter_name, flag in (execution_config.get("cli_flag_map") or {}).items():
+        value = values.get(parameter_name)
+        if value is None or value == "":
+            continue
+        arguments.extend([str(flag), str(value)])
+    return arguments
+
+
+def baseline_run_arguments(execution_config: dict[str, Any]) -> list[str]:
+    """Run arguments for the reference baseline (values from ``baseline_env``)."""
+    return [
+        *(str(argument) for argument in execution_config.get("run_args", [])),
+        *cli_flag_arguments(execution_config, execution_config.get("baseline_env", {})),
+    ]
+
+
+def read_source_codes(source_code_paths):
     source_codes = {}
-    for path in source_code_paths:
+    for path in resolve_source_files(source_code_paths):
         with open(path, "r", encoding="utf-8") as source_file:
-            source_codes[Path(path).name] = source_file.read()
+            source_codes[path.name] = source_file.read()
 
     return source_codes
 
@@ -116,45 +168,41 @@ def generate_compiler_details(
 
     The `compiler` argument selects the compiler executable (e.g. 'gcc' or 'clang').
     """
-    source_path = Path(source_file)
-    if not source_path.is_absolute():
-        source_path = _LASER_ROOT / source_path
-
     resolved_include_dirs = [
         path if Path(path).is_absolute() else str(_LASER_ROOT / path)
         for path in include_dirs
     ]
 
+    reports: list[str] = []
     try:
         with tempfile.TemporaryDirectory() as temporary_directory:
-            output_file = Path(temporary_directory) / "opt_report.o"
-            report_file = Path(temporary_directory) / "opt_report.txt"
+            for index, source_path in enumerate(resolve_source_files(source_file)):
+                output_file = Path(temporary_directory) / f"opt_report_{index}.o"
+                report_file = Path(temporary_directory) / f"opt_report_{index}.txt"
 
-            flags = [flag for flag in compile_flags if "-fopt-info" not in flag]
-            flags.extend(["-c", f"-fopt-info-all={report_file}"])
+                flags = [flag for flag in compile_flags if "-fopt-info" not in flag]
+                flags.extend(["-c", f"-fopt-info-all={report_file}"])
 
-            command = [compiler, *flags, str(source_path), "-o", str(output_file)]
-            for include_directory in resolved_include_dirs:
-                command.extend(["-I", include_directory])
+                command = [compiler, *flags, str(source_path), "-o", str(output_file)]
+                for include_directory in resolved_include_dirs:
+                    command.extend(["-I", include_directory])
 
-            result = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
+                result = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
 
-            if report_file.exists():
-                raw_report = report_file.read_text(encoding="utf-8")
-                return _clean_compiler_report(raw_report, str(source_path))
-
-            if result.stderr:
-                return result.stderr[:_COMPILER_REPORT_LIMIT]
-
-            return ""
+                if report_file.exists():
+                    raw_report = report_file.read_text(encoding="utf-8")
+                    reports.append(_clean_compiler_report(raw_report, str(source_path)))
+                elif result.stderr:
+                    reports.append(result.stderr[:_COMPILER_REPORT_LIMIT])
     except (OSError, subprocess.SubprocessError):
-        return ""
+        pass
+    return "\n".join(report for report in reports if report)[:_COMPILER_REPORT_LIMIT]
 
 
 def collect_baseline_measurements(
@@ -179,9 +227,7 @@ def collect_baseline_measurements(
     Warmups are discarded and the geometric mean of the successful measured
     runs is the baseline. The temporary executable is reused for ``perf stat``.
     """
-    source_path = Path(source_file)
-    if not source_path.is_absolute():
-        source_path = _LASER_ROOT / source_path
+    source_paths = resolve_source_files(source_file)
 
     resolved_include_dirs = [
         path if Path(path).is_absolute() else str(_LASER_ROOT / path)
@@ -199,7 +245,7 @@ def collect_baseline_measurements(
             command = [
                 compiler,
                 *flags,
-                str(source_path),
+                *(str(source_path) for source_path in source_paths),
                 "-o",
                 str(baseline_binary),
                 "-lm",
@@ -292,6 +338,7 @@ def collect_configuration_runtime(
         if isinstance(value, list):
             value = ",".join(str(item) for item in value)
         run_args.extend([f"--{parameter_name}", str(value)])
+    run_args.extend(cli_flag_arguments(execution_config, parameters))
 
     runtime, _ = collect_baseline_measurements(
         source_file=source_config["file"],

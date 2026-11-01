@@ -11,6 +11,7 @@ kernel:
     type: openmp
     backend: cpu
     language: c
+    iterations: 1
 
   hardware:
     target: cpu
@@ -89,6 +90,11 @@ kernel:
     warmup_runs: 1
     timed_runs: 3
     timeout_seconds: 120
+
+  deduplication:
+    # The final positional argument is a generated output file, not workload
+    # identity. Input sizes and input data paths remain part of the hash.
+    ignored_run_arg_indices: [5]
 
   loop_info:
     total_loops: 3

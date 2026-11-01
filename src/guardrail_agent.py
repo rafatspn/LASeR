@@ -14,14 +14,25 @@ import logging
 import os
 import re
 import time
-import urllib.error
-import urllib.request
 from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
-from analysis import AnalysisLLMClient, OpenRouterClient
+from langchain_core.messages import AIMessage, convert_to_messages
+from langchain_openai import ChatOpenAI
+
+from analysis import (
+    AnalysisLLMClient,
+    OpenRouterClient,
+    openrouter_provider_preferences,
+)
 from logging_utils import LOGGER_NAME
+from soft_guardrails import (
+    build_active_region,
+    expand_allowed_values,
+    finite_speedup,
+    parameter_domain,
+)
 
 
 logger = logging.getLogger(LOGGER_NAME)
@@ -264,67 +275,130 @@ class GuardrailLLMClient(Protocol):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         temperature: float,
-        max_tokens: int,
+        max_tokens: int | None,
     ) -> tuple[dict[str, Any], int]:
         """Return an assistant message and total token usage."""
 
 
+def _openai_assistant_message(message: AIMessage) -> dict[str, Any]:
+    """Convert LangChain's normalized response to the legacy agent shape."""
+    content = message.content
+    if not isinstance(content, str):
+        content = json.dumps(content, default=str)
+    normalized: dict[str, Any] = {"role": "assistant", "content": content}
+    calls: list[dict[str, Any]] = []
+    for call in message.tool_calls:
+        calls.append(
+            {
+                "id": str(call.get("id") or ""),
+                "type": "function",
+                "function": {
+                    "name": str(call.get("name") or ""),
+                    "arguments": json.dumps(call.get("args") or {}),
+                },
+            }
+        )
+    for call in message.invalid_tool_calls:
+        calls.append(
+            {
+                "id": str(call.get("id") or ""),
+                "type": "function",
+                "function": {
+                    "name": str(call.get("name") or ""),
+                    "arguments": call.get("args") or "{}",
+                },
+            }
+        )
+    if calls:
+        normalized["tool_calls"] = calls
+    return normalized
+
+
 class OpenRouterToolClient(OpenRouterClient):
-    """OpenRouter client variant that exposes chat-completion tool calls."""
+    """LangChain-backed OpenRouter client for tool-enabled chat completions.
+
+    The surrounding agents retain their small dictionary-based client protocol
+    so scripted test clients and pipeline call sites stay stable. LangChain owns
+    provider message conversion, tool binding, and assistant tool-call parsing.
+    """
+
+    def __init__(
+        self,
+        model_spec: str = _DEFAULT_MODEL,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        timeout_seconds: float = 600,
+        *,
+        chat_model: Any | None = None,
+    ) -> None:
+        super().__init__(
+            model_spec=model_spec,
+            api_key=api_key,
+            base_url=base_url,
+            timeout_seconds=timeout_seconds,
+        )
+        provider = openrouter_provider_preferences()
+        self._chat_model = chat_model or ChatOpenAI(
+            model=self.model,
+            api_key=self.api_key,
+            base_url=self.base_url,
+            timeout=self.timeout_seconds,
+            max_retries=0,
+            use_responses_api=False,
+            extra_body={"provider": provider} if provider else None,
+        )
 
     def chat_with_tools(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         temperature: float,
-        max_tokens: int,
+        max_tokens: int | None,
     ) -> tuple[dict[str, Any], int]:
-        payload = json.dumps(
-            {
-                "model": self.model,
-                "messages": messages,
-                "tools": tools,
-                "tool_choice": "auto",
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-            }
-        ).encode("utf-8")
-        request = urllib.request.Request(
-            f"{self.base_url}/chat/completions",
-            data=payload,
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
-            method="POST",
+        try:
+            tool_choice: str | dict[str, Any] = "auto"
+            if len(tools) == 1:
+                function = tools[0].get("function") or {}
+                if function.get("name") == "validate_candidates":
+                    tool_choice = "validate_candidates"
+            runnable = self._chat_model.bind_tools(
+                tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=False,
+            )
+            # None means no output cap: the model's own maximum applies.
+            limits = (
+                {} if max_tokens is None else {"max_completion_tokens": max_tokens}
+            )
+            response = runnable.invoke(
+                convert_to_messages(messages),
+                temperature=temperature,
+                **limits,
+            )
+        except Exception as error:
+            raise RuntimeError(f"Tool-calling LLM request failed: {error}") from error
+
+        if not isinstance(response, AIMessage):
+            raise RuntimeError("Tool-calling LLM did not return an AIMessage")
+        message = _openai_assistant_message(response)
+        usage = response.usage_metadata or {}
+        provider_usage = response.response_metadata.get("token_usage") or {}
+        if not message.get("tool_calls"):
+            # Some providers drop or truncate the call yet report a normal
+            # finish; record enough to tell which case occurred.
+            logger.warning(
+                "event=tool_call_missing model=%s finish_reason=%s "
+                "completion_tokens=%s content_chars=%d",
+                self.model,
+                response.response_metadata.get("finish_reason"),
+                provider_usage.get("completion_tokens"),
+                len(str(message.get("content") or "")),
+            )
+        tokens = int(
+            usage.get("total_tokens")
+            or provider_usage.get("total_tokens")
+            or len(str(message.get("content") or "").split()) * 2
         )
-
-        try:
-            with urllib.request.urlopen(  # noqa: S310 - configured HTTPS API
-                request,
-                timeout=self.timeout_seconds,
-            ) as response:
-                body = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as error:
-            details = error.read().decode("utf-8", errors="replace")[:500]
-            raise RuntimeError(
-                f"Guardrail LLM API returned HTTP {error.code}: {details}"
-            ) from error
-        except (urllib.error.URLError, TimeoutError) as error:
-            raise RuntimeError(f"Guardrail LLM API request failed: {error}") from error
-
-        try:
-            message = body["choices"][0]["message"]
-        except (KeyError, IndexError, TypeError) as error:
-            raise RuntimeError(
-                "Guardrail LLM API response did not contain an assistant message"
-            ) from error
-        if not isinstance(message, dict):
-            raise RuntimeError("Guardrail LLM assistant message was not an object")
-
-        usage = body.get("usage") or {}
-        content = message.get("content") or ""
-        tokens = int(usage.get("total_tokens") or len(str(content).split()) * 2)
         return message, tokens
 
 
@@ -401,7 +475,7 @@ def update_hard_guardrails_from_failures(
     model: str | None = None,
     api_base: str | None = None,
     temperature: float = 0.0,
-    max_tokens: int = 4096,
+    max_tokens: int | None = None,
     max_steps: int = 16,
     retries: int = 3,
     retry_base_seconds: float = 1.0,
@@ -489,16 +563,17 @@ def update_hard_guardrails_from_failures(
             llm_calls += attempts
             total_tokens += tokens
             assistant_message = _assistant_message(message)
-            messages.append(assistant_message)
             pending_calls = assistant_message.get("tool_calls") or []
 
             if not pending_calls:
+                messages.append(assistant_message)
                 completion_message = str(assistant_message.get("content") or "")
                 break
 
-            for raw_call in pending_calls:
+            parsed_calls = [_parse_tool_call(raw_call) for raw_call in pending_calls]
+            messages.append(assistant_message)
+            for call_id, tool_name, arguments in parsed_calls:
                 tool_calls += 1
-                call_id, tool_name, arguments = _parse_tool_call(raw_call)
                 before_count = len(hard_guardrails)
                 try:
                     if tool_name != "create_hard_guardrail":
@@ -585,8 +660,8 @@ def update_soft_guardrails_from_trends(
     model: str | None = None,
     api_base: str | None = None,
     temperature: float = 0.0,
-    max_tokens: int = 4096,
-    timeout_seconds: float = 120,
+    max_tokens: int | None = None,
+    timeout_seconds: float = 600,
     retries: int = 3,
     retry_base_seconds: float = 1.0,
 ) -> dict[str, Any]:
@@ -736,6 +811,236 @@ def update_soft_guardrails_from_trends(
     return snapshot
 
 
+def expand_soft_guardrails_from_escape(
+    *,
+    current_guardrails: dict[str, Any],
+    escaped_configuration: dict[str, Any],
+    boundary_crossed: dict[str, Any],
+    parameter_space: dict[str, Any],
+    speedup_gain: float,
+    iteration: int,
+) -> dict[str, Any]:
+    """Widen one soft boundary after a successful controlled escape.
+
+    The update is deterministic because the successful measurement is already
+    empirical evidence.  It includes all declared numeric values between the
+    previous boundary and the successful value, while hard/domain validation is
+    still performed before the configuration reaches this function.
+    """
+    snapshot = deepcopy(current_guardrails)
+    soft_guardrails = snapshot.setdefault("soft_guardrails", [])
+    guardrail_id = str(boundary_crossed.get("guardrail_id") or "")
+    parameter = str(boundary_crossed.get("parameter") or "")
+    direction = str(boundary_crossed.get("direction") or "").lower()
+    new_value = escaped_configuration.get(parameter)
+    updated_ids: list[str] = []
+
+    for guardrail in soft_guardrails:
+        if str(guardrail.get("id") or "") != guardrail_id:
+            continue
+        region = guardrail.get("active_region")
+        rules = region.get("parameters") if isinstance(region, dict) else None
+        rule = rules.get(parameter) if isinstance(rules, dict) else None
+        if not isinstance(rule, dict):
+            break
+        previous = deepcopy(region)
+        expanded = expand_allowed_values(rule, new_value, direction)
+        if not expanded or expanded == rule.get("allowed_values"):
+            break
+        rule["allowed_values"] = expanded
+        guardrail.setdefault("history", []).append(
+            {
+                "iteration": iteration,
+                "previous_constraint": str(guardrail.get("constraint") or ""),
+                "new_constraint": (
+                    f"Controlled-escape active values for {parameter}: {expanded!r}."
+                ),
+                "change_reason": (
+                    "A controlled-escape configuration improved the best speedup "
+                    f"by {float(speedup_gain):.6f} in the {direction} direction."
+                ),
+                "confidence_before": float(guardrail.get("confidence") or 0.0),
+                "confidence_after": min(
+                    1.0, float(guardrail.get("confidence") or 0.0) + 0.05
+                ),
+                "trigger": "perturbation_feedback",
+                "previous_active_region": previous,
+                "new_active_region": deepcopy(region),
+            }
+        )
+        guardrail["constraint"] = (
+            f"Controlled-escape active values for {parameter}: {expanded!r}."
+        )
+        guardrail["confidence"] = min(
+            1.0, float(guardrail.get("confidence") or 0.0) + 0.05
+        )
+        guardrail["origin"] = "perturbation_feedback"
+        updated_ids.append(guardrail_id)
+        break
+
+    snapshot.setdefault("metadata", {})["escape_expansion"] = {
+        "status": "expanded" if updated_ids else "no_change",
+        "iteration": iteration,
+        "updated_guardrail_ids": updated_ids,
+        "boundary_crossed": deepcopy(boundary_crossed),
+        "speedup_gain": float(speedup_gain),
+    }
+    return snapshot
+
+
+def contract_soft_guardrails_after_failed_escape(
+    *,
+    current_guardrails: dict[str, Any],
+    evaluation_history: list[dict[str, Any]],
+    parameter_space: dict[str, Any],
+    iteration: int,
+    degradation_epsilon: float,
+    min_support: int = 2,
+) -> dict[str, Any]:
+    """Apply the paper's parameter-wise contraction after all escapes fail.
+
+    A best-configuration value is barred only when, after removing the singular
+    best observation, at least ``min_support`` measurements using that value are
+    worse than an alternative value by more than ``degradation_epsilon``.  This
+    captures the paper's explicit case where one interaction makes a generally
+    degrading parameter value appear in the current best configuration.
+    """
+    snapshot = deepcopy(current_guardrails)
+    soft_guardrails = snapshot.setdefault("soft_guardrails", [])
+    successful = [
+        record
+        for record in evaluation_history
+        if finite_speedup(record) is not None
+        and isinstance(record.get("parameters"), dict)
+    ]
+    updated_ids: list[str] = []
+    if not successful:
+        snapshot.setdefault("metadata", {})["escape_contraction"] = {
+            "status": "no_change",
+            "iteration": iteration,
+            "updated_guardrail_ids": [],
+        }
+        return snapshot
+
+    best_record = max(successful, key=lambda item: finite_speedup(item) or float("-inf"))
+    best_parameters = best_record["parameters"]
+    next_id = _next_soft_guardrail_number(soft_guardrails)
+
+    for parameter, specification in parameter_space.items():
+        if parameter not in best_parameters:
+            continue
+        best_value = best_parameters[parameter]
+        same_value: list[float] = []
+        alternatives: dict[str, list[float]] = {}
+        for record in successful:
+            if record is best_record or parameter not in record["parameters"]:
+                continue
+            speedup = finite_speedup(record)
+            if speedup is None:
+                continue
+            value = record["parameters"][parameter]
+            if value == best_value:
+                same_value.append(speedup)
+            else:
+                alternatives.setdefault(repr(value), []).append(speedup)
+        if len(same_value) < max(int(min_support), 1) or not alternatives:
+            continue
+        alternative_means = [
+            sum(values) / len(values)
+            for values in alternatives.values()
+            if len(values) >= max(int(min_support), 1)
+        ]
+        if not alternative_means:
+            continue
+        degrading_mean = sum(same_value) / len(same_value)
+        best_alternative_mean = max(alternative_means)
+        if best_alternative_mean - degrading_mean <= float(degradation_epsilon):
+            continue
+
+        domain = parameter_domain(specification)
+        contracted = [value for value in domain if value != best_value]
+        if not contracted:
+            continue
+        existing = _soft_guardrail_for_parameters(soft_guardrails, [parameter])
+        if existing is None:
+            guardrail_id = f"SG_{next_id:03d}"
+            next_id += 1
+            existing = create_soft_guardrail(
+                guardrail_id=guardrail_id,
+                parameters=[parameter],
+                constraint=(
+                    f"Avoid {parameter}={best_value!r}; outside the singular best "
+                    "configuration it showed a degrading empirical mean."
+                ),
+                confidence=0.85,
+                origin="perturbation_feedback",
+                iteration_added=max(iteration, 1),
+            )
+            existing["active_region"] = {
+                "parameters": {
+                    parameter: {
+                        "allowed_values": contracted,
+                        "domain_values": domain,
+                        "source_trend": "failed_escape_contraction",
+                    }
+                }
+            }
+            soft_guardrails.append(existing)
+            updated_ids.append(guardrail_id)
+            continue
+
+        region = existing.setdefault("active_region", {"parameters": {}})
+        rules = region.setdefault("parameters", {})
+        old_region = deepcopy(region)
+        rule = rules.setdefault(
+            parameter,
+            {
+                "allowed_values": list(domain),
+                "domain_values": list(domain),
+                "source_trend": "failed_escape_contraction",
+            },
+        )
+        old_allowed = list(rule.get("allowed_values") or domain)
+        new_allowed = [value for value in old_allowed if value != best_value]
+        if not new_allowed or new_allowed == old_allowed:
+            continue
+        previous_constraint = str(existing.get("constraint") or "")
+        new_constraint = (
+            f"Avoid {parameter}={best_value!r}; outside the singular best "
+            "configuration it showed a degrading empirical mean."
+        )
+        rule["allowed_values"] = new_allowed
+        rule["source_trend"] = "failed_escape_contraction"
+        existing.setdefault("history", []).append(
+            {
+                "iteration": iteration,
+                "previous_constraint": previous_constraint,
+                "new_constraint": new_constraint,
+                "change_reason": (
+                    f"Mean speedup {degrading_mean:.6f} across {len(same_value)} "
+                    f"supporting evaluations trailed an alternative mean "
+                    f"{best_alternative_mean:.6f} after every escape attempt failed."
+                ),
+                "confidence_before": float(existing.get("confidence") or 0.0),
+                "confidence_after": 0.85,
+                "trigger": "perturbation_feedback",
+                "previous_active_region": old_region,
+                "new_active_region": deepcopy(region),
+            }
+        )
+        existing["constraint"] = new_constraint
+        existing["confidence"] = 0.85
+        existing["origin"] = "perturbation_feedback"
+        updated_ids.append(str(existing.get("id") or ""))
+
+    snapshot.setdefault("metadata", {})["escape_contraction"] = {
+        "status": "contracted" if updated_ids else "no_change",
+        "iteration": iteration,
+        "updated_guardrail_ids": updated_ids,
+    }
+    return snapshot
+
+
 def generate_guardrails(
     *,
     app_config: dict[str, Any],
@@ -750,7 +1055,7 @@ def generate_guardrails(
     model: str | None = None,
     api_base: str | None = None,
     temperature: float = 0.0,
-    max_tokens: int = 4096,
+    max_tokens: int | None = None,
     max_steps: int = 32,
     retries: int = 3,
     retry_base_seconds: float = 1.0,
@@ -817,10 +1122,10 @@ def generate_guardrails(
         llm_calls += attempts
         total_tokens += tokens
         assistant_message = _assistant_message(message)
-        messages.append(assistant_message)
         pending_calls = assistant_message.get("tool_calls") or []
 
         if not pending_calls:
+            messages.append(assistant_message)
             created_user_constraints = sum(
                 guardrail["origin"] == "user_provided"
                 for guardrail in hard_guardrails
@@ -841,9 +1146,10 @@ def generate_guardrails(
             completion_message = str(assistant_message.get("content") or "")
             break
 
-        for raw_call in pending_calls:
+        parsed_calls = [_parse_tool_call(raw_call) for raw_call in pending_calls]
+        messages.append(assistant_message)
+        for call_id, tool_name, arguments in parsed_calls:
             tool_calls += 1
-            call_id, tool_name, arguments = _parse_tool_call(raw_call)
             try:
                 result = _execute_tool(
                     tool_name=tool_name,
@@ -991,7 +1297,7 @@ def _call_with_retry(
     client: GuardrailLLMClient,
     messages: list[dict[str, Any]],
     temperature: float,
-    max_tokens: int,
+    max_tokens: int | None,
     retries: int,
     retry_base_seconds: float,
     tools: list[dict[str, Any]] | None = None,
@@ -1384,6 +1690,17 @@ def _normalize_trend_decision(
                     and raw_update.get("perturbation_candidate") is True
                 ),
                 "best_configuration_preserved": best_preserved,
+                "active_region": (
+                    build_active_region(
+                        parameters,
+                        parameter_trends,
+                        parameter_space,
+                        best_config,
+                        str(new_constraint or ""),
+                    )
+                    if action in {"update", "expand"}
+                    else {}
+                ),
             }
         )
 
@@ -1429,6 +1746,10 @@ def _apply_soft_guardrail_decisions(
                 iteration_added=iteration,
             )
             soft_guardrails.append(new_guardrail)
+            if decision.get("active_region"):
+                new_guardrail["active_region"] = deepcopy(
+                    decision["active_region"]
+                )
             decision["guardrail_id"] = guardrail_id
             updated_ids.append(guardrail_id)
             continue
@@ -1443,11 +1764,19 @@ def _apply_soft_guardrail_decisions(
                 "confidence_before": float(existing.get("confidence") or 0.0),
                 "confidence_after": decision["confidence"],
                 "trigger": "trend_update",
+                "previous_active_region": deepcopy(
+                    existing.get("active_region") or {}
+                ),
+                "new_active_region": deepcopy(
+                    decision.get("active_region") or {}
+                ),
             }
         )
         existing["constraint"] = decision["new_constraint"]
         existing["confidence"] = decision["confidence"]
         existing["origin"] = "trend_based_degradation"
+        if decision.get("active_region"):
+            existing["active_region"] = deepcopy(decision["active_region"])
         decision["guardrail_id"] = str(existing.get("id") or "")
         updated_ids.append(decision["guardrail_id"])
     return updated_ids, perturbation_candidates

@@ -168,7 +168,7 @@ class AnalysisLLMClient(Protocol):
         prompt: str,
         system: str,
         temperature: float,
-        max_tokens: int,
+        max_tokens: int | None,
     ) -> tuple[str, int]:
         """Return response text and total tokens used."""
 
@@ -182,6 +182,22 @@ class ParameterAnalysisError(RuntimeError):
         self.attempts = attempts
 
 
+def openrouter_provider_preferences() -> dict[str, Any] | None:
+    """Return OpenRouter provider routing from ``OPENROUTER_PROVIDER`` (JSON).
+
+    Some providers serving a model mishandle features LASeR relies on (e.g.
+    forced tool calls), so the launcher can steer routing per model, e.g.
+    ``{"ignore": ["CoreWeave"]}``.
+    """
+    raw = os.getenv("OPENROUTER_PROVIDER", "").strip()
+    if not raw:
+        return None
+    preferences = json.loads(raw)
+    if not isinstance(preferences, dict):
+        raise ValueError("OPENROUTER_PROVIDER must be a JSON object")
+    return preferences
+
+
 class OpenRouterClient:
     """Small OpenRouter chat-completions client with no SDK dependency."""
 
@@ -190,7 +206,7 @@ class OpenRouterClient:
         model_spec: str = _DEFAULT_MODEL,
         api_key: str | None = None,
         base_url: str | None = None,
-        timeout_seconds: float = 120,
+        timeout_seconds: float = 600,
     ) -> None:
         self.model_spec = model_spec
         self.provider, self.model = _parse_model_spec(model_spec)
@@ -215,19 +231,23 @@ class OpenRouterClient:
         prompt: str,
         system: str,
         temperature: float,
-        max_tokens: int,
+        max_tokens: int | None,
     ) -> tuple[str, int]:
-        payload = json.dumps(
-            {
-                "model": self.model,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": prompt},
-                ],
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-            }
-        ).encode("utf-8")
+        request_body: dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": temperature,
+        }
+        # None means no output cap: the model's own maximum applies.
+        if max_tokens is not None:
+            request_body["max_tokens"] = max_tokens
+        provider = openrouter_provider_preferences()
+        if provider:
+            request_body["provider"] = provider
+        payload = json.dumps(request_body).encode("utf-8")
         request = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=payload,
@@ -274,8 +294,8 @@ def analyze_parameters(
     api_base: str | None = None,
     max_workers: int = 8,
     temperature: float = 0.1,
-    max_tokens: int = 4096,
-    timeout_seconds: float = 120,
+    max_tokens: int | None = None,
+    timeout_seconds: float = 600,
     retries: int = 3,
     retry_base_seconds: float = 1.0,
 ) -> dict[str, Any]:
@@ -409,7 +429,7 @@ def _analyze_single_parameter(
     perf_stat: str,
     client: AnalysisLLMClient,
     temperature: float,
-    max_tokens: int,
+    max_tokens: int | None,
     retries: int,
     retry_base_seconds: float,
 ) -> tuple[dict[str, Any], int, int]:

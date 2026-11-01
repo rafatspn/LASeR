@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
-import json
 import logging
 import math
 import random
@@ -16,9 +15,11 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any, Callable
 
+import numpy as np
 import yaml
 
 from src.initialize import (
+    baseline_run_arguments,
     collect_baseline_measurements,
     collect_configuration_runtime,
 )
@@ -164,6 +165,8 @@ class Evaluation:
     status: str
     error_message: str | None
     best_speedup_so_far: float
+    wallclock_seconds: float | None = None
+    timestamp: str = ""
 
 
 @dataclass
@@ -184,15 +187,51 @@ class BaselineResult:
     evaluation_history: list[dict[str, Any]]
     run_args: dict[str, Any] = field(default_factory=dict)
     algorithm_metadata: dict[str, Any] = field(default_factory=dict)
+    parameter_names: list[str] = field(default_factory=list)
 
     def save(self, output_dir: str | Path) -> Path:
+        """Save evaluations using the same CSV schema as LASeR."""
         output = Path(output_dir)
-        output.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
-        path = output / (
-            f"baseline_result_{self.method}_{self.kernel_name}_{timestamp}.json"
-        )
-        path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        if output.suffix.lower() == ".csv":
+            path = output
+        else:
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+            path = output / self.kernel_name / f"{self.method}_{timestamp}.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fieldnames = [
+            "iteration",
+            "phase",
+            "config_id",
+            *self.parameter_names,
+            "runtime_seconds",
+            "speedup",
+            "status",
+            "error_message",
+            "wallclock_seconds",
+            "timestamp",
+        ]
+        with path.open("x", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=fieldnames)
+            writer.writeheader()
+            for item in self.evaluation_history:
+                config = item.get("config", {})
+                evaluation = int(item.get("eval_num", 0))
+                writer.writerow(
+                    {
+                        "iteration": max(evaluation - 1, 0),
+                        "phase": self.method,
+                        "config_id": (
+                            f"{self.kernel_name}_{self.method}_{evaluation:04d}"
+                        ),
+                        **{name: config.get(name) for name in self.parameter_names},
+                        "runtime_seconds": item.get("runtime_seconds"),
+                        "speedup": item.get("speedup"),
+                        "status": item.get("status", ""),
+                        "error_message": item.get("error_message") or "",
+                        "wallclock_seconds": item.get("wallclock_seconds"),
+                        "timestamp": item.get("timestamp", ""),
+                    }
+                )
         return path.resolve()
 
 
@@ -211,18 +250,28 @@ class Evaluator:
         self.domains = parameter_domains(app_config)
         self.parameter_names = list(self.domains)
         self.compiler = shutil.which(compiler) or compiler
+        # Applications measured exhaustively ahead of time name their results
+        # in kernel.execution.results_csv; read outcomes from it, never run.
+        configured_csv = (app_config["kernel"].get("execution") or {}).get("results_csv")
+        if not csv_path and configured_csv:
+            csv_path = str(
+                configured_csv
+                if Path(configured_csv).is_absolute()
+                else Path(__file__).resolve().parent.parent / configured_csv
+            )
         self.csv_path = csv_path
         self._csv_index: dict[tuple[str, ...], dict[str, str]] = {}
         self.optimal_speedup = 0.0
 
         if csv_path:
-            with Path(csv_path).open(newline="", encoding="utf-8") as stream:
+            with Path(csv_path).open(newline="", encoding="utf-8-sig") as stream:
                 rows = list(csv.DictReader(stream))
             for row in rows:
                 key = tuple(normalize_value(row.get(name)) for name in self.parameter_names)
                 self._csv_index[key] = row
                 try:
-                    if row.get("status", "success") == "success":
+                    status = row.get("status") or row.get("compilation_status") or "success"
+                    if status == "success":
                         self.optimal_speedup = max(
                             self.optimal_speedup, float(row.get("speedup") or 0.0)
                         )
@@ -247,7 +296,7 @@ class Evaluator:
                 "baseline_compile_flags", source.get("compile_flags", [])
             ),
             include_dirs=source.get("include_dirs", []),
-            run_args=execution.get("run_args", []),
+            run_args=baseline_run_arguments(execution),
             environment=execution.get("baseline_env", {}),
             compiler=self.compiler,
             baseline_runs=execution.get("baseline_runs", 1),
@@ -343,6 +392,12 @@ class SearchState:
             status=status,
             error_message=error,
             best_speedup_so_far=self.best_speedup,
+            # Same clock as BaselineResult.runtime_seconds: includes baseline
+            # measurement/initialization so it is comparable with LASeR.
+            wallclock_seconds=(
+                perf_counter() - self.started + self.evaluator.initialization_seconds
+            ),
+            timestamp=datetime.now(timezone.utc).isoformat(),
         )
         self.history.append(evaluation)
         LOGGER.info(
@@ -381,6 +436,7 @@ class SearchState:
             evaluation_history=[asdict(item) for item in self.history],
             run_args=run_args or {},
             algorithm_metadata=self.algorithm_metadata,
+            parameter_names=list(self.evaluator.parameter_names),
         )
 
 
@@ -388,7 +444,15 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
     parser.add_argument("--app-config", required=True, metavar="PATH")
     parser.add_argument("--budget", type=int, default=50, metavar="N")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--output", default="results/baselines", metavar="DIR")
+    parser.add_argument(
+        "--output",
+        default="results",
+        metavar="PATH",
+        help=(
+            "CSV output path, or results root where "
+            "<benchmark>/<tuner>_<timestamp>.csv is created."
+        ),
+    )
     parser.add_argument("--compiler", default="gcc")
     parser.add_argument(
         "--csv", default=None, metavar="PATH",
@@ -410,6 +474,8 @@ def make_evaluator(args: argparse.Namespace) -> tuple[dict[str, Any], Evaluator]
         baseline_runtime=args.baseline_runtime,
     )
     random.seed(args.seed)
+    # OpenTuner's particle-swarm operators draw from numpy's global RNG.
+    np.random.seed(args.seed)
     return app_config, evaluator
 
 

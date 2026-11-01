@@ -1,4 +1,6 @@
 tuner_env
+gptune_env
+.env
 benchmarks
 *.pyc
 *.log
@@ -7,3 +9,16 @@ logs/
 tests/
 # Keep the shared submission entry point versioned.
 !scripts/run_laser.sh
+*.out
+.env
+*.csv
+*.db
+*.json
+*.yaml
+*.yml
+*.sh
+*.zip
+*.tar.gz
+*-shm
+*-wal
+
